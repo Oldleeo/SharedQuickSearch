@@ -71,7 +71,7 @@ public static class TeamIndexShare
         var shared = new List<FileEntry>(entries.Count);
         foreach (var entry in entries)
         {
-            if (PathRules.IsInTeamCache(entry.FullPath)) continue;
+            if (PathRules.IsInIgnoredFolder(entry.FullPath)) continue;
             var root = roots.FirstOrDefault(x => UncPaths.Rewrite(entry.FullPath, x.Local, x.Shared) is not null);
             if (root is null) continue;
             var copy = Copy(entry);
@@ -153,7 +153,7 @@ public static class TeamIndexShare
             if (entry is null) continue;
             var root = roots.FirstOrDefault(x => UncPaths.Rewrite(entry.FullPath, x.Shared, x.Local) is not null);
             if (root is null) continue;
-            if (mySharedExclusions.Any(excluded => PathRules.IsSameOrChild(entry.FullPath, excluded)) || PathRules.IsInTeamCache(entry.FullPath)) continue;
+            if (mySharedExclusions.Any(excluded => PathRules.IsSameOrChild(entry.FullPath, excluded)) || PathRules.IsInIgnoredFolder(entry.FullPath)) continue;
             entry.FullPath = UncPaths.Rewrite(entry.FullPath, root.Shared, root.Local)!;
             var lastSeparator = entry.FullPath.LastIndexOf('\\');
             entry.ParentPath = lastSeparator >= 0 ? entry.FullPath[..lastSeparator] : root.Local;

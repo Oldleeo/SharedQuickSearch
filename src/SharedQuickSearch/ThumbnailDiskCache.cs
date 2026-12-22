@@ -32,9 +32,12 @@ internal sealed class ThumbnailDiskCache
     public long LimitBytes { get => Interlocked.Read(ref _limitBytes); set => Interlocked.Exchange(ref _limitBytes, Math.Max(64L * 1024 * 1024, value)); }
     public bool IsFull { get { var size = Interlocked.Read(ref _sizeBytes); return size >= 0 && size >= LimitBytes; } }
 
-    public static string KeyFor(FileEntry entry)
+    public static string KeyFor(FileEntry entry) => KeyFor(RootAddresses.Primary(entry.FullPath), entry);
+
+    /// <summary>按指定的路径算（不看地址身份）。</summary>
+    public static string KeyFor(string path, FileEntry entry)
     {
-        var text = $"{entry.FullPath.ToLowerInvariant()}|{entry.LastWriteUtc.Ticks}|{entry.Size}";
+        var text = $"{path.ToLowerInvariant()}|{entry.LastWriteUtc.Ticks}|{entry.Size}";
         return Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
     }
 

@@ -183,7 +183,7 @@
                             <StackPanel Margin="0,10,0,0">
                                 <TextBlock Text="第 2 步 · 共 4 步" Style="{StaticResource FlowEyebrow}"/>
                                 <TextBlock Text="哪些文件夹不用录入" Style="{StaticResource FlowTitle}"/>
-                                <TextBlock x:Name="ExcludeLead" Style="{StaticResource FlowLead}" Text="打开开关的文件夹不会进索引。我在你的共享盘第一层找了一遍，回收站、缩略图缓存这类已经先帮你打开了。"/>
+                                <TextBlock x:Name="ExcludeLead" Style="{StaticResource FlowLead}" Text="打开开关的文件夹不会进索引。回收站、快照、缩略图缓存这类系统文件夹，软件固定跳过，不用管。"/>
                             </StackPanel>
                             <Grid Grid.Row="1" Margin="0,16,0,8">
                                 <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False">

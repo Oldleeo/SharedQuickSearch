@@ -29,7 +29,7 @@ public sealed record SearchResponse(
 /// 并发模型：所有写操作（扫描提交、实时变更、排除规则）都经过同一把异步锁串行执行；
 /// 扫描进行时到达的实时变更先记下来，扫描结果提交后再补上，不会丢也不会被覆盖。
 /// 读（搜索）只拿不可变快照，不加锁、不等待。
-/// 保存合并：变更后 4 秒内的多次修改只写一次文件；扫描完成立即写；退出前 FlushAsync。
+/// 保存合并：变更后 30 秒内的多次修改只写一次文件；扫描完成立即写；退出前 FlushAsync。
 /// </summary>
 public sealed class FileIndexService : IDisposable
 {
@@ -43,7 +43,10 @@ public sealed class FileIndexService : IDisposable
 
     private const int ParallelThreshold = 20_000;
     private const int PrefixCacheLimit = 80_000;
-    private static readonly TimeSpan SaveDelay = TimeSpan.FromSeconds(4);
+    // 每次保存都要重写整个索引（20 万条约 80 MB）：攒 30 秒写一次。退出前会写；万一断电，丢的这点变化下次校准会补上
+    private static readonly TimeSpan SaveDelay = TimeSpan.FromSeconds(30);
+    // 中文直接写，不转成 \uXXXX：文件更小，读写更快；旧版本照样读得出来
+    private static readonly JsonSerializerOptions SaveOptions = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     /// <summary>预先算好的搜索字段，条目不变就一直复用，不重复做小写和拼音。</summary>
     private sealed class SearchRecord
@@ -52,7 +55,7 @@ public sealed class FileIndexService : IDisposable
         {
             Entry = entry;
             Name = entry.Name.ToLowerInvariant();
-            // 只拿根目录以下的相对路径参与匹配：所有文件共有的 \\192.168.10.17\共享素材库 前缀没有区分度，
+            // 只拿根目录以下的相对路径参与匹配：所有文件共有的 \\192.0.2.17\共享素材库 前缀没有区分度，
             // 还会让输入单个数字时命中全部文件。
             var full = entry.FullPath;
             var root = entry.RootPath;
@@ -100,7 +103,27 @@ public sealed class FileIndexService : IDisposable
         public Lazy<Dictionary<string, List<FileEntry>>> Children { get; }
     }
 
-    private sealed record PrefixCache(Snapshot Snapshot, string TextKey, List<SearchRecord> Matches);
+    private sealed record PrefixCache(Snapshot Snapshot, string TextKey, string?[] PinyinTerms, string? PinyinWhole, List<SearchRecord> Matches)
+    {
+        /// <summary>
+        /// 继续往后输入时，新结果是不是一定在这份结果里。
+        /// 例外：接着打的字让某一段开始能按拼音匹配（“14” → “14b”），会多出原来没有的结果，这时要从头搜。
+        /// </summary>
+        public bool Covers(Snapshot snapshot, ParsedQuery query, string?[] pinyinTerms, string? pinyinWhole)
+        {
+            if (!ReferenceEquals(Snapshot, snapshot) || !query.IsPureText || !query.TextKey.StartsWith(TextKey, StringComparison.Ordinal)) return false;
+            if (pinyinWhole is not null && PinyinWhole is null) return false;
+            for (var i = 0; i < PinyinTerms.Length && i < pinyinTerms.Length; i++)
+                if (pinyinTerms[i] is not null && PinyinTerms[i] is null) return false;
+            return true;
+        }
+
+        /// <summary>
+        /// 只有一个有效字符时只比文件名，不比路径、拼音和去分隔符的写法，结果偏少，不能给后面的输入当范围：
+        /// 以前先打 b 再打成 bdt，“白底图”就搜不到了。
+        /// </summary>
+        public static bool CanKeep(ParsedQuery query) => query.IsPureText && query.CompactText.Length >= 2;
+    }
 
     private readonly string _indexPath;
     // 1.12 之前的索引文件：1.10 以前全角 ／ ＼ 被当成分隔符，旧文件里这类路径是错的，读进来时要迁移
@@ -203,9 +226,18 @@ public sealed class FileIndexService : IDisposable
                 _needsFullScan = true;
             }
             var normalizedExclusions = PathRules.NormalizeDistinct(exclusions);
-            var records = await Task.Run(() => entries
-                .Where(x => !PathRules.IsExcluded(x.FullPath, normalizedExclusions) && !IsBuiltInIgnored(x))
-                .Select(x => new SearchRecord(x)).ToList());
+            var records = await Task.Run(() =>
+            {
+                var relist = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var kept = new List<SearchRecord>(entries.Count);
+                foreach (var entry in entries)
+                {
+                    if (IsRootItself(entry)) continue;
+                    if (PathRules.IsUnderAny(entry.FullPath, normalizedExclusions)) relist.Add(entry.ParentPath);
+                    else if (!IsBuiltInIgnored(entry)) kept.Add(new SearchRecord(entry));
+                }
+                return ForgetListing(kept, relist);
+            });
             await _mutate.WaitAsync();
             try { Publish(new Snapshot(records)); }
             finally { _mutate.Release(); }
@@ -236,7 +268,7 @@ public sealed class FileIndexService : IDisposable
                 entry.ParentPath = PathRules.Normalize(entry.ParentPath);
                 entry.RootPath = PathRules.Normalize(entry.RootPath);
                 if (entry.FullPath.Length == 0 || !seen.Add(entry.FullPath)) continue;
-                if (PathRules.IsExcluded(entry.FullPath, normalizedExclusions) || IsBuiltInIgnored(entry)) continue;
+                if (PathRules.IsUnderAny(entry.FullPath, normalizedExclusions) || IsBuiltInIgnored(entry) || IsRootItself(entry)) continue;
                 list.Add(new SearchRecord(entry));
             }
             return list;
@@ -262,10 +294,17 @@ public sealed class FileIndexService : IDisposable
         Interlocked.Increment(ref _version);
     }
 
-    private void ScheduleSave() => _saveTimer.Change(SaveDelay, Timeout.InfiniteTimeSpan);
+    private int _saveScheduled;
+
+    /// <summary>已经排了一次就不再往后推：共享盘上一直有变化时，也保证每 30 秒能存一次。</summary>
+    private void ScheduleSave()
+    {
+        if (Interlocked.Exchange(ref _saveScheduled, 1) == 0) _saveTimer.Change(SaveDelay, Timeout.InfiniteTimeSpan);
+    }
 
     private async Task SaveIfDirtyAsync()
     {
+        Volatile.Write(ref _saveScheduled, 0);
         if (Interlocked.Read(ref _version) == Interlocked.Read(ref _savedVersion)) return;
         try { await SaveNowAsync(CancellationToken.None).ConfigureAwait(false); } catch { ScheduleSave(); }
     }
@@ -281,7 +320,7 @@ public sealed class FileIndexService : IDisposable
             var temporaryPath = _indexPath + ".tmp";
             await using (var stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, true))
             {
-                await JsonSerializer.SerializeAsync(stream, entries, cancellationToken: cancellationToken).ConfigureAwait(false);
+                await JsonSerializer.SerializeAsync(stream, entries, SaveOptions, cancellationToken).ConfigureAwait(false);
             }
             File.Move(temporaryPath, _indexPath, true);
             Interlocked.Exchange(ref _savedVersion, version);
@@ -320,6 +359,8 @@ public sealed class FileIndexService : IDisposable
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var errors = new List<string>();
         var failedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // 这次扫描里每个文件夹的 (列出内容时的修改时间, 当前修改时间)，提交前统一写进记录
+        var listings = new Dictionary<string, (DateTime Listed, DateTime Modified)>(StringComparer.OrdinalIgnoreCase);
         var skipped = 0;
         var scanned = 0;
         var reused = 0;
@@ -348,7 +389,7 @@ public sealed class FileIndexService : IDisposable
                 foreach (var root in normalizedRoots)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (PathRules.IsExcluded(root, normalizedExclusions)) { skipped++; continue; }
+                    if (PathRules.IsUnderAny(root, normalizedExclusions)) { skipped++; continue; }
                     if (!Directory.Exists(root))
                     {
                         errors.Add($"无法访问：{root}");
@@ -362,7 +403,7 @@ public sealed class FileIndexService : IDisposable
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         var current = pending.Pop();
-                        if (PathRules.IsExcluded(current, normalizedExclusions)) { skipped++; continue; }
+                        if (PathRules.IsUnderAny(current, normalizedExclusions)) { skipped++; continue; }
                         processedDirectories++;
 
                         // 快速校准：目录没变，沿用上次的子项
@@ -372,16 +413,19 @@ public sealed class FileIndexService : IDisposable
                         {
                             DateTime currentModified;
                             try { currentModified = Directory.GetLastWriteTimeUtc(current); } catch { currentModified = DateTime.MinValue; }
-                            if (currentModified != DateTime.MinValue && currentModified == known.Entry.LastWriteUtc)
+                            if (currentModified != DateTime.MinValue && currentModified == known.Entry.ListedUtc)
                             {
                                 reused++;
+                                var hidChild = false;
                                 foreach (var child in children)
                                 {
-                                    if (PathRules.IsExcluded(child.FullPath, normalizedExclusions) || IsBuiltInIgnored(child)) { skipped++; continue; }
+                                    if (PathRules.IsUnderAny(child.FullPath, normalizedExclusions)) { skipped++; hidChild = true; continue; }
+                                    if (IsBuiltInIgnored(child)) { skipped++; continue; }
                                     if (seen.Add(child.FullPath)) entries.Add(child);
                                     if (child.IsDirectory) pending.Push(child.FullPath);
                                     scanned++;
                                 }
+                                listings[current] = (hidChild ? default : currentModified, currentModified);
                                 ReportMaybe(current);
                                 continue;
                             }
@@ -389,6 +433,10 @@ public sealed class FileIndexService : IDisposable
 
                         try
                         {
+                            // 先记修改时间再列内容：列的过程中有变化，下次会发现时间对不上，重新列
+                            DateTime modified;
+                            try { modified = Directory.GetLastWriteTimeUtc(current); } catch { modified = DateTime.MinValue; }
+                            var hidChild = false;
                             var options = new EnumerationOptions
                             {
                                 RecurseSubdirectories = false,
@@ -400,7 +448,7 @@ public sealed class FileIndexService : IDisposable
                             {
                                 cancellationToken.ThrowIfCancellationRequested();
                                 var fullPath = PathRules.Normalize(item.FullName);
-                                if (PathRules.IsExcluded(fullPath, normalizedExclusions)) { skipped++; continue; }
+                                if (PathRules.IsUnderAny(fullPath, normalizedExclusions)) { skipped++; hidChild = true; continue; }
                                 if (IsBuiltInIgnored(item)) { skipped++; continue; }
                                 if (seen.Add(fullPath))
                                 {
@@ -412,6 +460,8 @@ public sealed class FileIndexService : IDisposable
                                 scanned++;
                                 if (scanned % 100 == 0) ReportMaybe(fullPath);
                             }
+                            // 里面有被排除的东西：以后取消排除时修改时间不会变，所以不标记成“列全了”
+                            listings[current] = (hidChild ? default : modified, modified);
                         }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
                         {
@@ -436,14 +486,14 @@ public sealed class FileIndexService : IDisposable
                 foreach (var record in previous.Records)
                 {
                     var oldEntry = record.Entry;
-                    if (PathRules.IsExcluded(oldEntry.FullPath, normalizedExclusions) || IsBuiltInIgnored(oldEntry)) continue;
+                    if (PathRules.IsUnderAny(oldEntry.FullPath, normalizedExclusions) || IsBuiltInIgnored(oldEntry)) continue;
                     if (!failedPaths.Any(failed => PathRules.IsSameOrChild(oldEntry.FullPath, failed))) continue;
                     if (seen.Add(oldEntry.FullPath)) entries.Add(oldEntry);
                 }
             }
 
             // 复用没变的搜索记录（不重算小写、拼音）
-            var records = await Task.Run(() => entries.Select(entry =>
+            var records = await Task.Run(() => entries.Select(entry => ApplyListing(entry, listings)).Select(entry =>
                 previous.ByPath.TryGetValue(entry.FullPath, out var old) && ReferenceEquals(old.Entry, entry) ? old : new SearchRecord(entry)).ToList(), cancellationToken);
 
             await _mutate.WaitAsync(CancellationToken.None);
@@ -490,6 +540,103 @@ public sealed class FileIndexService : IDisposable
         }
     }
 
+    /// <summary>文件夹的列出时间变了就换一个新对象；没变的沿用原对象（搜索记录和缩略图都不用重来）。</summary>
+    private static FileEntry ApplyListing(FileEntry entry, Dictionary<string, (DateTime Listed, DateTime Modified)> listings)
+    {
+        if (!entry.IsDirectory) return entry;
+        var (listed, modified) = listings.TryGetValue(entry.FullPath, out var value) ? value : (default, entry.LastWriteUtc);
+        if (modified == DateTime.MinValue) modified = entry.LastWriteUtc;
+        return entry.ListedUtc == listed && entry.LastWriteUtc == modified ? entry : entry.WithListing(listed, modified);
+    }
+
+    /// <summary>这些文件夹下次快速校准时重新列一遍内容（刚从里面去掉过东西、或者有变化没能确认）。</summary>
+    private static List<SearchRecord> ForgetListing(List<SearchRecord> records, HashSet<string> folders)
+    {
+        if (folders.Count == 0) return records;
+        for (var i = 0; i < records.Count; i++)
+        {
+            var entry = records[i].Entry;
+            if (entry.IsDirectory && entry.ListedUtc != default && folders.Contains(entry.FullPath))
+                records[i] = new SearchRecord(entry.WithListing(default, entry.LastWriteUtc));
+        }
+        return records;
+    }
+
+    /// <summary>索引目录自己的那一条：约定不入库。旧版本实时监听会误收进来，载入、导入、换地址时去掉。</summary>
+    private static bool IsRootItself(FileEntry entry) => entry.IsDirectory && entry.FullPath.Equals(entry.RootPath, StringComparison.OrdinalIgnoreCase);
+
+    // ================= 换服务器地址 =================
+
+    /// <summary>
+    /// from 已经连不上时，用索引里记着的文件去 to 核对是不是同一份。索引里没有 from 的文件就没有证据。
+    /// 会访问共享盘，只在后台线程调用。
+    /// </summary>
+    public Evidence LooksSame(string from, string to)
+    {
+        var folder = new[] { from };
+        var files = _snapshot.Records.Select(x => x.Entry).Where(x => !x.IsDirectory && x.Size > 0 && PathRules.IsUnderAny(x.FullPath, folder)).ToList();
+        var step = Math.Max(1, files.Count / 40);
+        var samples = files.Where((_, i) => i % step == 0).Take(40).Select(x => new FileSample(x.FullPath[from.Length..], x.Size, x.LastWriteUtc)).ToList();
+        return RootAddresses.Compare(samples, to);
+    }
+
+    /// <summary>索引里有没有这些目录（包括目录自己那一条）。</summary>
+    public bool HasAnyUnder(IReadOnlyCollection<string> roots)
+    {
+        var folders = roots.ToArray();
+        return _snapshot.Records.Any(record => PathRules.IsUnderAny(record.Entry.FullPath, folders));
+    }
+
+    /// <summary>
+    /// 把索引里 from 下面的路径全部改成 to，不访问共享盘；同时按排除规则再过滤一遍，提交的快照里一定没有排除过的东西。
+    /// 返回改了多少条；正在扫描时返回 0。
+    /// </summary>
+    public async Task<int> MoveRootAsync(string from, string to, IReadOnlyCollection<string>? exclusions = null)
+    {
+        var hidden = PathRules.NormalizeDistinct(exclusions ?? Array.Empty<string>());
+        await _mutate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_rebuilding) return 0;
+            var moved = 0;
+            var records = await Task.Run(() =>
+            {
+                var folder = new[] { from };
+                string Change(string path) => PathRules.IsUnderAny(path, folder) ? to + path[from.Length..] : path;
+                // 以前两个地址都扫过的话，新地址下已经有一份：每个路径只留一条
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var relist = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var kept = new List<SearchRecord>(_snapshot.Records.Count);
+                foreach (var record in _snapshot.Records)
+                {
+                    var current = record;
+                    var entry = record.Entry;
+                    if (PathRules.IsUnderAny(entry.FullPath, folder))
+                    {
+                        moved++;
+                        if (entry.FullPath.Length == from.Length) continue; // 目录自己那一条
+                        var copy = entry.WithListing(entry.ListedUtc, entry.LastWriteUtc);
+                        copy.FullPath = Change(entry.FullPath);
+                        copy.ParentPath = Change(entry.ParentPath);
+                        copy.RootPath = Change(entry.RootPath);
+                        copy.IsOffline = false;
+                        entry = copy;
+                        current = new SearchRecord(copy);
+                    }
+                    if (IsRootItself(entry)) continue;
+                    if (PathRules.IsUnderAny(entry.FullPath, hidden)) relist.Add(entry.ParentPath);
+                    else if (seen.Add(entry.FullPath)) kept.Add(current);
+                }
+                return ForgetListing(kept, relist);
+            }).ConfigureAwait(false);
+            if (moved == 0) return 0;
+            Publish(new Snapshot(records));
+            ScheduleSave();
+            return moved;
+        }
+        finally { _mutate.Release(); }
+    }
+
     // ================= 实时变更 =================
 
     public async Task<int> ApplyChangesAsync(IEnumerable<string> paths, IReadOnlyCollection<string> exclusions)
@@ -519,12 +666,23 @@ public sealed class FileIndexService : IDisposable
         var map = new Dictionary<string, SearchRecord>(current.ByPath, StringComparer.OrdinalIgnoreCase);
         var removedPrefixes = new List<string>();
         var changed = 0;
+        // 去掉过东西、或者没能确认的文件夹：下次快速校准重新列一遍，万一是共享盘闪断造成的误判也能补回来
+        var relist = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var rootAlive = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        void Relist(string path)
+        {
+            var parent = map.TryGetValue(path, out var known) ? known.Entry.ParentPath : PathRules.Normalize(Path.GetDirectoryName(path) ?? "");
+            if (parent.Length > 0) relist.Add(parent);
+        }
 
         foreach (var path in paths)
         {
-            if (PathRules.IsInTeamCache(path)) continue;
-            if (PathRules.IsExcluded(path, exclusions))
+            if (PathRules.IsInIgnoredFolder(path)) continue;
+            // 索引目录自己不入库，只收它里面的东西（里面一有变化，监听就会报它自己也变了）
+            if (_roots.Contains(path, StringComparer.OrdinalIgnoreCase) && !_roots.Any(x => x.Length < path.Length && PathRules.IsSameOrChild(path, x))) continue;
+            if (PathRules.IsUnderAny(path, exclusions))
             {
+                Relist(path);
                 if (map.Remove(path, out var gone)) { changed++; if (gone.Entry.IsDirectory) removedPrefixes.Add(path); }
                 continue;
             }
@@ -533,6 +691,12 @@ public sealed class FileIndexService : IDisposable
             try { info = Directory.Exists(path) ? new DirectoryInfo(path) : File.Exists(path) ? new FileInfo(path) : null; } catch { }
             if (info is null)
             {
+                Relist(path);
+                // 查不到不等于删了：共享盘断开时所有文件都“查不到”。根目录也连不上，或者报的是网络错误，就先留着
+                var owner = RootFor(path);
+                if (!rootAlive.TryGetValue(owner, out var alive))
+                    rootAlive[owner] = alive = owner.Length == 0 || ShareGuard.ProbePath(owner) == PathStatus.Exists;
+                if (!alive || ShareGuard.ProbePath(path) != PathStatus.Missing) continue;
                 // 删除：文件 O(1)；目录记下前缀，最后一次扫描统一去掉子项
                 if (map.Remove(path, out var gone)) { changed++; if (gone.Entry.IsDirectory) removedPrefixes.Add(path); }
                 else removedPrefixes.Add(path);
@@ -545,8 +709,10 @@ public sealed class FileIndexService : IDisposable
             }
 
             var root = RootFor(path);
-            var wasKnown = map.ContainsKey(path);
+            var wasKnown = map.TryGetValue(path, out var before);
             var entry = CreateEntry(info, root, info is FileInfo f ? TryGetLength(f) : 0, TryGetModified(info));
+            // 只知道文件夹变了，没有重新列它：列出时间保持原来的，校准时会发现对不上
+            if (before is { Entry.IsDirectory: true }) entry.ListedUtc = before.Entry.ListedUtc;
             map[path] = new SearchRecord(entry);
             changed++;
 
@@ -563,7 +729,7 @@ public sealed class FileIndexService : IDisposable
                         foreach (var child in new DirectoryInfo(folder).EnumerateFileSystemInfos("*", new EnumerationOptions { RecurseSubdirectories = false, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint }))
                         {
                             var childPath = PathRules.Normalize(child.FullName);
-                            if (PathRules.IsExcluded(childPath, exclusions) || IsBuiltInIgnored(child)) continue;
+                            if (PathRules.IsUnderAny(childPath, exclusions) || IsBuiltInIgnored(child)) continue;
                             map[childPath] = new SearchRecord(CreateEntry(child, root, child is FileInfo file ? TryGetLength(file) : 0, TryGetModified(child)));
                             changed++;
                             if (child is DirectoryInfo) pending.Push(childPath);
@@ -585,8 +751,9 @@ public sealed class FileIndexService : IDisposable
             changed += doomed.Count;
         }
 
-        if (changed == 0) return 0;
-        Publish(new Snapshot(map.Values.ToList()));
+        if (changed == 0 && !relist.Any(x => map.TryGetValue(x, out var folder) && folder.Entry.ListedUtc != default)) return 0;
+        Publish(new Snapshot(ForgetListing(map.Values.ToList(), relist)));
+        if (changed == 0) ScheduleSave();
         return changed;
     }
 
@@ -604,7 +771,14 @@ public sealed class FileIndexService : IDisposable
         try
         {
             var current = _snapshot;
-            var filtered = current.Records.Where(x => !PathRules.IsExcluded(x.Entry.FullPath, normalized) && !IsBuiltInIgnored(x.Entry)).ToList();
+            var relist = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var filtered = new List<SearchRecord>(current.Records.Count);
+            foreach (var record in current.Records)
+            {
+                if (PathRules.IsUnderAny(record.Entry.FullPath, normalized)) relist.Add(record.Entry.ParentPath);
+                else if (!IsBuiltInIgnored(record.Entry)) filtered.Add(record);
+            }
+            ForgetListing(filtered, relist);
             var removed = current.Records.Count - filtered.Count;
             if (removed > 0)
             {
@@ -653,23 +827,16 @@ public sealed class FileIndexService : IDisposable
         }
 
         // 纯文字、而且是在上一次的基础上继续输入：只在上一次的命中里筛（打字越多越快）
-        IEnumerable<SearchRecord> candidates = snapshot.Records;
-        var cache = _prefixCache;
-        if (parsed.IsPureText && cache is not null && ReferenceEquals(cache.Snapshot, snapshot)
-            && parsed.TextKey.StartsWith(cache.TextKey, StringComparison.Ordinal))
-        {
-            candidates = cache.Matches;
-        }
-
         var pinyinTerms = parsed.Terms.Select(t => { var c = QueryParser.Compact(t); return Pinyin.IsPinyinQuery(c) ? c : null; }).ToArray();
         var pinyinWhole = Pinyin.IsPinyinQuery(parsed.CompactText) ? parsed.CompactText : null;
-        var source = candidates as List<SearchRecord> ?? candidates.ToList();
+        var cache = _prefixCache;
+        var source = cache is not null && cache.Covers(snapshot, parsed, pinyinTerms, pinyinWhole) ? cache.Matches : snapshot.Records;
         List<SearchRecord> matches = source.Count >= ParallelThreshold
             ? source.AsParallel().Where(r => IsMatch(r, parsed, pinyinTerms, pinyinWhole)).ToList()
             : source.Where(r => IsMatch(r, parsed, pinyinTerms, pinyinWhole)).ToList();
 
-        if (parsed.IsPureText && matches.Count <= PrefixCacheLimit)
-            _prefixCache = new PrefixCache(snapshot, parsed.TextKey, matches);
+        if (PrefixCache.CanKeep(parsed) && matches.Count <= PrefixCacheLimit)
+            _prefixCache = new PrefixCache(snapshot, parsed.TextKey, pinyinTerms, pinyinWhole, matches);
 
         var counts = new Dictionary<SearchCategory, int>
         {
@@ -785,9 +952,9 @@ public sealed class FileIndexService : IDisposable
     private static DateTime TryGetModified(FileSystemInfo info) { try { return info.LastWriteTimeUtc; } catch { return DateTime.MinValue; } }
     private static DateTime TryGetCreated(FileSystemInfo info) { try { return info.CreationTimeUtc; } catch { return DateTime.MinValue; } }
     private static bool IsBuiltInIgnored(FileSystemInfo info) =>
-        (info is FileInfo && BuiltInIgnoredFileNames.Contains(info.Name)) || PathRules.IsInTeamCache(info.FullName);
+        (info is FileInfo && BuiltInIgnoredFileNames.Contains(info.Name)) || PathRules.IsInIgnoredFolder(info.FullName);
     private static bool IsBuiltInIgnored(FileEntry entry) =>
-        (!entry.IsDirectory && BuiltInIgnoredFileNames.Contains(entry.Name)) || PathRules.IsInTeamCache(entry.FullPath);
+        (!entry.IsDirectory && BuiltInIgnoredFileNames.Contains(entry.Name)) || PathRules.IsInIgnoredFolder(entry.FullPath);
 
     private static IndexProgress CreateProgress(int scanned, int processedDirectories, int pendingDirectories, DateTime started, string currentPath)
     {

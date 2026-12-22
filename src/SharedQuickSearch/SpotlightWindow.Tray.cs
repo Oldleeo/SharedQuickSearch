@@ -134,6 +134,20 @@ public partial class SpotlightWindow
         if (restored > 0 || dropMissing) SaveTray();
     }
 
+    /// <summary>换了服务器地址：收集栏里的文件跟着换（索引已经改好以后调用）。</summary>
+    public void MoveTray(Func<string, string> change)
+    {
+        for (var i = 0; i < _trayPending.Count; i++) _trayPending[i] = change(_trayPending[i]);
+        foreach (var item in ActiveTray.ToList())
+        {
+            var path = change(item.Entry.FullPath);
+            if (path == item.Entry.FullPath || !_host.Index.TryGet(path, out var entry) || entry is null) continue;
+            entry.Thumbnail = item.Entry.Thumbnail;
+            _tray[_tray.IndexOf(item)] = new TrayItem(entry);
+        }
+        SyncTrayState();
+    }
+
     private bool InTray(string path) => _trayPaths.Contains(path);
 
     // ================= 面板高度：给收集栏留位置 =================
@@ -564,6 +578,7 @@ public partial class SpotlightWindow
     private void TrayDrag_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         _trayDragPressed = true;
+        foreach (var entry in TrayEntries) ShareGuard.Warm(entry.FullPath);
         _trayDragPoint = e.GetPosition(this);
         e.Handled = true;
     }
@@ -586,11 +601,14 @@ public partial class SpotlightWindow
 
     private void DragEntries(DependencyObject source, IReadOnlyList<FileEntry> entries, bool pulse)
     {
-        if (entries.Count == 0) return;
+        if (entries.Count == 0 || !CanDrag(entries)) return;
         _dragging = true;
         try
         {
-            var effect = DragOut.Start(source, entries, new Point(84, 75));
+            DragDropEffects effect;
+            var dragWatch = System.Diagnostics.Stopwatch.StartNew();
+            using (Diagnostics.Step($"拖出 {entries.Count} 个文件（等接收的程序）")) effect = DragOut.Start(source, entries, new Point(84, 75));
+            Diagnostics.Note($"拖出 {entries.Count} 个：{effect}，{dragWatch.ElapsedMilliseconds} ms");
             if (effect.HasFlag(DragDropEffects.Copy))
             {
                 if (pulse) PulseCards();
@@ -611,10 +629,10 @@ public partial class SpotlightWindow
         e.Handled = true;
         if (e.ClickCount >= 2)
         {
-            try { FileActions.Open(item.Entry); _host.RecordRecent("", new[] { item.Entry }); if (!_workbench) HideAnimated(); }
-            catch (Exception ex) { ShowStatus("打开失败：" + ex.Message); }
+            _ = LaunchAsync(new[] { item.Entry }, FileActions.OpenAsync, "打开", "");
             return;
         }
+        ShareGuard.Warm(item.Entry.FullPath);
         _pressedCard = item;
         _cardPressPoint = e.GetPosition(this);
     }
@@ -661,8 +679,8 @@ public partial class SpotlightWindow
         e.Handled = true;
         var entry = item.Entry;
         var menu = new ContextMenu { PlacementTarget = (UIElement)sender, Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint };
-        menu.Items.Add(MenuItemFor("打开", "双击", "", () => { try { FileActions.Open(entry); } catch (Exception ex) { ShowStatus("打开失败：" + ex.Message); } }));
-        menu.Items.Add(MenuItemFor("打开所在位置", "", "", () => { try { FileActions.Reveal(entry); } catch (Exception ex) { ShowStatus("定位失败：" + ex.Message); } }));
+        menu.Items.Add(MenuItemFor("打开", "双击", "", () => _ = LaunchAsync(new[] { entry }, FileActions.OpenAsync, "打开", "")));
+        menu.Items.Add(MenuItemFor("打开所在位置", "", "", () => _ = LaunchAsync(new[] { entry }, FileActions.RevealAsync, "定位", "")));
         menu.Items.Add(MenuItemFor("复制这个文件", "", "", () => { try { FileActions.CopyItems(new[] { entry }); ShowStatus("文件已复制，可以直接粘贴"); } catch (Exception ex) { ShowStatus("复制失败：" + ex.Message); } }));
         menu.Items.Add(new Separator());
         menu.Items.Add(MenuItemFor("移出收集栏", "中键", "", () => Uncollect(new[] { entry })));

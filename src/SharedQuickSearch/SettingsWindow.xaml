@@ -100,7 +100,7 @@
                             <Border Style="{StaticResource SettingCard}">
                                 <StackPanel>
                                     <TextBlock Text="要索引的目录" Style="{StaticResource SettingTitle}"/>
-                                    <TextBlock Text="会扫描目录里的全部文件和子文件夹，可以直接粘贴 UNC 路径，例如 \\192.168.10.17\共享素材库" Style="{StaticResource SettingHint}"/>
+                                    <TextBlock Text="可以直接粘贴路径，例如 \\192.168.10.17\共享素材库。同一台服务器的几个 IP 可以都加，确认是同一份后合并，哪个能用就用哪个。" Style="{StaticResource SettingHint}"/>
                                     <Grid Margin="0,14,0,0">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                         <TextBox x:Name="RootPathBox" local:Ui.Placeholder="\\服务器\共享文件夹" KeyDown="RootPathBox_KeyDown"/>
@@ -121,6 +121,28 @@
                                             </DataTemplate>
                                         </ItemsControl.ItemTemplate>
                                     </ItemsControl>
+                                    <StackPanel x:Name="AddressPanel" Visibility="Collapsed" Margin="0,8,0,0">
+                                        <TextBlock Text="同一台服务器的几个地址" Style="{StaticResource SettingTitle}" FontSize="12.5"/>
+                                        <TextBlock Text="分别打开看到同一批文件，就选“是同一个”。保存后生效。" Style="{StaticResource SettingHint}" Margin="0,2,0,6"/>
+                                        <ItemsControl ItemsSource="{Binding AddressPairs}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border CornerRadius="8" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource StrokeBrush}" BorderThickness="1" Padding="12,10" Margin="0,0,0,6">
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                                            <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                                                                <TextBlock Text="{Binding State}" Foreground="{DynamicResource AccentBrush}" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                                                <TextBlock Text="{Binding A}" TextTrimming="CharacterEllipsis" ToolTip="{Binding A}"/>
+                                                                <TextBlock Text="{Binding B}" TextTrimming="CharacterEllipsis" ToolTip="{Binding B}"/>
+                                                            </StackPanel>
+                                                            <Button Grid.Column="1" Content="{Binding SameText}" Tag="{Binding}" Click="SameAddress_Click" VerticalAlignment="Center"/>
+                                                            <Button Grid.Column="2" Content="{Binding DifferentText}" Tag="{Binding}" Click="DifferentAddress_Click" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                                        </Grid>
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
                                     <TextBlock x:Name="RootsEmptyText" Text="还没有添加目录" Style="{StaticResource Caption}" Margin="2,10,0,0"/>
                                 </StackPanel>
                             </Border>
@@ -365,6 +387,20 @@
                                 </StackPanel>
                             </StackPanel>
                             <TextBlock Text="共享盘素材的本机索引、搜索和预览工具。为按 SKU 找图、找源文件的日常场景而做。" Style="{StaticResource SettingHint}" Margin="0,18,0,20"/>
+
+                            <Border Style="{StaticResource SettingCard}">
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <Border Width="44" Height="44" CornerRadius="22" Background="{DynamicResource AccentSoftBrush}">
+                                        <TextBlock Style="{StaticResource Icon}" Text="&#xE9D9;" FontSize="18" Foreground="{DynamicResource AccentBrush}"/>
+                                    </Border>
+                                    <StackPanel Grid.Column="1" Margin="14,0,16,0" VerticalAlignment="Center">
+                                        <TextBlock Text="遇到卡死或打不开" Style="{StaticResource SettingTitle}"/>
+                                        <TextBlock x:Name="DiagnosticsHint" Text="复制一份诊断信息发给维护的人。包含版本、共享盘反应快慢、卡住和报错的记录；文件名和搜索内容会去掉，服务器名会保留。" Style="{StaticResource SettingHint}"/>
+                                    </StackPanel>
+                                    <Button x:Name="DiagnosticsButton" Grid.Column="2" Content="复制诊断信息" Click="CopyDiagnostics_Click"/>
+                                </Grid>
+                            </Border>
 
                             <!-- 在线更新：强制自动，这里只显示状态、手动检查、改更新源 -->
                             <Border Style="{StaticResource SettingCard}">

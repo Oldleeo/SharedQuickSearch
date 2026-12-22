@@ -415,15 +415,6 @@ public partial class OnboardingWindow : Window
 
     // ================= 第 2 步：不录入的文件夹 =================
 
-    /// <summary>NAS 常见的系统目录：默认排除。</summary>
-    private static readonly Dictionary<string, string> KnownJunk = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["#recycle"] = "NAS 回收站", ["@Recycle"] = "NAS 回收站", ["$RECYCLE.BIN"] = "回收站", [".Trash"] = "回收站", [".Trashes"] = "回收站",
-        ["@eaDir"] = "群晖缩略图缓存", ["@Recently-Snapshot"] = "快照", ["#snapshot"] = "快照", [".snapshot"] = "快照", ["~snapshot"] = "快照",
-        ["System Volume Information"] = "系统文件夹", ["lost+found"] = "系统文件夹", ["@tmp"] = "临时文件", [".AppleDouble"] = "Mac 隐藏文件",
-        [".@__thumb"] = "NAS 缩略图缓存", ["@__thumb"] = "NAS 缩略图缓存", [".streams"] = "系统文件夹"
-    };
-
     /// <summary>名字像备份、旧版的：只提示，不默认排除。</summary>
     private static readonly string[] MaybeArchive = { "备份", "backup", "旧版", "旧稿", "归档", "archive", "废弃", "old" };
 
@@ -446,6 +437,7 @@ public partial class OnboardingWindow : Window
         LoadingDot.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0.25, TimeSpan.FromMilliseconds(600)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever });
 
         var found = new List<ExcludeCandidate>();
+        var systemFolders = 0;
         foreach (var root in reachable)
         {
             var list = Task.Run(() =>
@@ -459,9 +451,8 @@ public partial class OnboardingWindow : Window
             {
                 var name = System.IO.Path.GetFileName(folder);
                 if (_excludes.Any(x => x.Path.Equals(folder, StringComparison.OrdinalIgnoreCase))) continue;
-                if (KnownJunk.TryGetValue(name, out var reason) || name.StartsWith(".Trash", StringComparison.OrdinalIgnoreCase))
-                    found.Add(new ExcludeCandidate(folder, reason ?? "回收站", true));
-                else if (MaybeArchive.Any(word => name.Contains(word, StringComparison.OrdinalIgnoreCase)))
+                if (PathRules.IsSystemFolderName(name)) { systemFolders++; continue; } // 软件固定跳过，不用选
+                if (MaybeArchive.Any(word => name.Contains(word, StringComparison.OrdinalIgnoreCase)))
                     found.Add(new ExcludeCandidate(folder, "像是备份", false));
                 else
                     found.Add(new ExcludeCandidate(folder, "", false));
@@ -481,10 +472,8 @@ public partial class OnboardingWindow : Window
         else
         {
             ExcludeLoading.Visibility = Visibility.Collapsed;
-            var junk = _excludes.Count(x => x.IsExcluded && x.Reason is not ("手动添加" or "已设置"));
-            ExcludeLead.Text = junk > 0
-                ? $"打开开关的文件夹不会进索引。我在第一层找到 {_excludes.Count} 个文件夹，其中 {junk} 个是回收站、缩略图缓存这类，已经先帮你打开了。"
-                : $"打开开关的文件夹不会进索引。第一层一共 {_excludes.Count} 个文件夹，没有发现回收站这类系统目录。";
+            ExcludeLead.Text = $"打开开关的文件夹不会进索引。第一层一共 {_excludes.Count} 个文件夹。"
+                + (systemFolders > 0 ? $"另有 {systemFolders} 个回收站、快照这类系统文件夹，软件固定跳过，不用管。" : "回收站、快照这类系统文件夹，软件固定跳过。");
         }
     }
 

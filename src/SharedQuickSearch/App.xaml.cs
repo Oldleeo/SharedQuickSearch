@@ -14,10 +14,14 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        // 共享盘卡住时会占住一些后台线程：多备一些，搜索和读本机缓存不用排队等它们
+        ThreadPool.GetMinThreads(out var workers, out var completionPorts);
+        ThreadPool.SetMinThreads(Math.Max(workers, 32), completionPorts);
         // 常驻后台的工具不能因为一个意外异常整个退出：记下来，提示一次，继续运行
         DispatcherUnhandledException += (_, args) =>
         {
             args.Handled = true;
+            Diagnostics.Note($"程序错误：{args.Exception.GetType().Name} {args.Exception.Message}");
             try
             {
                 // 同一个错误反复出现（比如每次排版都抛）时只记前 20 条，日志最多 1 MB

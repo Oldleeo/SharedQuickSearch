@@ -46,6 +46,16 @@ public sealed class AppSettings
     public bool FullScanOwed { get; set; }
     /// <summary>把自己扫好的索引放进全组缓存给同事用。权限比别人大的电脑（老板、管理员）关掉。</summary>
     public bool PublishSharedIndex { get; set; } = true;
+    /// <summary>同一个目录填了几个地址时，现在在用哪个。</summary>
+    public List<string> ActiveAddresses { get; set; } = new();
+    /// <summary>
+    /// 确认过是同一份 / 确认不同的地址配对（RootAddresses.PairKey）。两边都没有的 = 待核对。
+    /// 1.13.1 试装版只比了第一层文件夹名，记在 SameServers 里，不可靠，这里换了名字，会重新核对。
+    /// </summary>
+    public List<string> ConfirmedServers { get; set; } = new();
+    public List<string> DifferentServers { get; set; } = new();
+    /// <summary>地址（小写）→ 本机缩略图缓存统一用的地址。</summary>
+    public Dictionary<string, string> AddressIdentities { get; set; } = new();
 
     public AppSettings Clone() => new()
     {
@@ -76,7 +86,11 @@ public sealed class AppSettings
         TeamCacheFolder = TeamCacheFolder,
         DoubleCtrlSummon = DoubleCtrlSummon,
         FullScanOwed = FullScanOwed,
-        PublishSharedIndex = PublishSharedIndex
+        PublishSharedIndex = PublishSharedIndex,
+        ActiveAddresses = ActiveAddresses?.ToList() ?? new(),
+        ConfirmedServers = ConfirmedServers?.ToList() ?? new(),
+        AddressIdentities = AddressIdentities is null ? new() : new(AddressIdentities),
+        DifferentServers = DifferentServers?.ToList() ?? new()
     };
 }
 
@@ -117,6 +131,18 @@ public static class SettingsStore
         var normalized = settings.Clone();
         normalized.IndexRoots = PathRules.NormalizeDistinct(settings.IndexRoots).ToList();
         normalized.ExcludedPaths = PathRules.NormalizeDistinct(settings.ExcludedPaths).ToList();
-        File.WriteAllText(SettingsPath, JsonSerializer.Serialize(normalized, new JsonSerializerOptions { WriteIndented = true }));
+        WriteAtomic(SettingsPath, JsonSerializer.Serialize(normalized, new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    /// <summary>先完整写进临时文件、落盘，再换上去：写到一半断电也不会把设置弄丢。</summary>
+    internal static void WriteAtomic(string path, string text)
+    {
+        var temporary = path + ".tmp";
+        using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            stream.Write(System.Text.Encoding.UTF8.GetBytes(text));
+            stream.Flush(flushToDisk: true);
+        }
+        File.Move(temporary, path, overwrite: true);
     }
 }

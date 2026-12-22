@@ -14,6 +14,9 @@
     <Compile Include="..\..\src\SharedQuickSearch\UpdateFileTransaction.cs" />
     <Compile Include="..\..\src\SharedQuickSearch\UpdateHealth.cs" />
     <Compile Include="..\..\src\SharedQuickSearch\UncPaths.cs" />
+    <Compile Include="..\..\src\SharedQuickSearch\ShareGuard.cs" />
+    <Compile Include="..\..\src\SharedQuickSearch\RootAddresses.cs" />
+    <Compile Include="..\..\src\SharedQuickSearch\Diagnostics.cs" />
     <Compile Include="..\..\src\SharedQuickSearch\TeamCacheLocator.cs" />
     <Compile Include="..\..\src\SharedQuickSearch\TeamIndexShare.cs" />
     <Compile Include="..\..\src\SharedQuickSearch\VideoFrameExtractor.cs" />

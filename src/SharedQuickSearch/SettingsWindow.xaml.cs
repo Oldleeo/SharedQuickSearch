@@ -18,6 +18,12 @@ public partial class SettingsWindow : Window
     public ObservableCollection<string> Exclusions { get; } = new();
     public AppSettings? SavedSettings { get; private set; }
 
+    /// <summary>一对只差服务器地址的目录，在设置里显示成一行。</summary>
+    public sealed record AddressPair(string A, string B, string State, string SameText, string DifferentText);
+    public ObservableCollection<AddressPair> AddressPairs { get; } = new();
+    /// <summary>用户这次说的：是同一个 / 不是。</summary>
+    public List<(string A, string B, bool Same)> AddressDecisions { get; } = new();
+
     private readonly AppSettings _source;
     private readonly ThumbnailService? _thumbnails;
     private readonly Func<int>? _previewableCount;
@@ -43,7 +49,8 @@ public partial class SettingsWindow : Window
 
         foreach (var path in _source.IndexRoots) Roots.Add(path);
         foreach (var path in _source.ExcludedPaths) Exclusions.Add(path);
-        Roots.CollectionChanged += (_, _) => UpdateEmptyHints();
+        Roots.CollectionChanged += (_, _) => { UpdateEmptyHints(); RefreshAddressPairs(); };
+        RefreshAddressPairs();
         Exclusions.CollectionChanged += (_, _) => UpdateEmptyHints();
         UpdateEmptyHints();
 
@@ -331,6 +338,36 @@ public partial class SettingsWindow : Window
         box.Focus();
     }
 
+    private void RefreshAddressPairs()
+    {
+        AddressPairs.Clear();
+        for (var i = 0; i < Roots.Count; i++)
+            for (var j = i + 1; j < Roots.Count; j++)
+            {
+                var (a, b) = (Roots[i], Roots[j]);
+                if (RootAddresses.PairKey(a, b) is not { } key) continue;
+                var said = AddressDecisions.FindLast(x => RootAddresses.PairKey(x.A, x.B) == key);
+                bool? same = said.A is not null ? said.Same : _source.ConfirmedServers.Contains(key) ? true : _source.DifferentServers.Contains(key) ? false : null;
+                AddressPairs.Add(new AddressPair(a, b, same switch
+                {
+                    true => "✓ 已选：是同一个目录，不重复，哪个能用就用哪个",
+                    false => "✓ 已选：不是同一个，分开索引",
+                    _ => "请选择：它们打开是同一个文件夹吗？"
+                }, same == true ? "✓ 是同一个" : "是同一个", same == false ? "✓ 不是" : "不是"));
+            }
+        AddressPanel.Visibility = AddressPairs.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void SameAddress_Click(object sender, RoutedEventArgs e) => DecideAddress(sender, same: true);
+    private void DifferentAddress_Click(object sender, RoutedEventArgs e) => DecideAddress(sender, same: false);
+
+    private void DecideAddress(object sender, bool same)
+    {
+        if ((sender as FrameworkElement)?.Tag is not AddressPair pair) return;
+        AddressDecisions.Add((pair.A, pair.B, same));
+        RefreshAddressPairs();
+    }
+
     private void RemoveRoot_Click(object sender, RoutedEventArgs e) { if ((sender as FrameworkElement)?.Tag is string path) Roots.Remove(path); }
     private void RemoveExclude_Click(object sender, RoutedEventArgs e) { if ((sender as FrameworkElement)?.Tag is string path) Exclusions.Remove(path); }
     private void BrowseRoot_Click(object sender, RoutedEventArgs e) => BrowseInto(RootPathBox);
@@ -390,6 +427,15 @@ public partial class SettingsWindow : Window
     // ================= 关于 =================
 
     private void Author_Click(object sender, RoutedEventArgs e) => ExternalLinks.OpenOldleeProfile();
+    private async void CopyDiagnostics_Click(object sender, RoutedEventArgs e)
+    {
+        if (Application.Current.MainWindow is not MainWindow host) return;
+        DiagnosticsButton.IsEnabled = false;
+        DiagnosticsHint.Text = "正在收集，最多十几秒…";
+        DiagnosticsHint.Text = await host.CopyDiagnosticsAsync();
+        DiagnosticsButton.IsEnabled = true;
+    }
+
     private void Privacy_Click(object sender, RoutedEventArgs e) => new PrivacyWindow { Owner = this }.ShowDialog();
     private void Tutorial_Click(object sender, RoutedEventArgs e) => new OnboardingWindow(null, tutorialOnly: true) { Owner = this, WindowStartupLocation = WindowStartupLocation.CenterOwner }.ShowDialog();
 

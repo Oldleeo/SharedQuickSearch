@@ -42,9 +42,13 @@ public static class TeamCacheLocator
 
     /// <summary>找已经存在的缓存文件夹；没有就建一个（create=true 时）。都不行返回 null。</summary>
     /// <param name="skip">不要这个（上次用它时没权限）。</param>
-    public static Task<string?> FindOrCreateAsync(IEnumerable<string> roots, bool create, string? skip = null) =>
-        FindOrCreateInAsync(Candidates(roots).Where(parent => skip is null
-            || !string.Equals(Path.Combine(parent, PathRules.TeamCacheFolderName).TrimEnd('\\'), skip.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)).ToList(), create);
+    public static async Task<string?> FindOrCreateAsync(IEnumerable<string> roots, bool create, string? skip = null)
+    {
+        // 查映射盘对应的服务器路径要问 Windows，断线时可能会慢：不在界面线程上做
+        var parents = await Task.Run(() => Candidates(roots).Where(parent => skip is null
+            || !string.Equals(Path.Combine(parent, PathRules.TeamCacheFolderName).TrimEnd('\\'), skip.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)).ToList()).ConfigureAwait(false);
+        return await FindOrCreateInAsync(parents, create).ConfigureAwait(false);
+    }
 
     /// <summary>在给定的父目录里找 / 建（测试也用这个）。</summary>
     public static async Task<string?> FindOrCreateInAsync(IReadOnlyList<string> parents, bool create)

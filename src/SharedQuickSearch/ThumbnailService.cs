@@ -41,7 +41,9 @@ public sealed class ThumbnailService : IDisposable
     private readonly StaWorkerPool _shell = new(4, "缩略图", ThreadPriority.BelowNormal);
     private readonly StaWorkerPool _background = new(1, "缩略图后台", ThreadPriority.Lowest);
     private readonly StaWorkerPool _preview = new(1, "预览", ThreadPriority.Normal);
+    // 本机缓存和共享盘分开排队：共享盘卡住时占满的是自己那几个名额，本机缓存里的缩略图照常出来
     private readonly SemaphoreSlim _io = new(8);
+    private readonly SemaphoreSlim _shareIo = new(6);
     private volatile ThumbnailDiskCache _disk;
     private volatile TeamThumbnailCache? _team;
     private readonly Timer _teamProbe;
@@ -217,6 +219,7 @@ public sealed class ThumbnailService : IDisposable
     public async Task<BitmapSource?> LoadVideoPreviewAsync(string path, int maxEdge, CancellationToken cancellationToken)
     {
         if (!VideoFrameExtractor.MayBeAvailable) return null;
+        if (!await ShareGuard.EnsureReachableAsync(path, cancellationToken: cancellationToken).ConfigureAwait(false)) return null;
         using var scope = ForegroundScope();
         var bmp = await VideoFrameExtractor.ExtractAsync(path, maxEdge, background: false, cancellationToken).ConfigureAwait(false);
         return bmp is null ? null : ImageCodec.Decode(bmp, 0, bmp.Length);
@@ -225,6 +228,7 @@ public sealed class ThumbnailService : IDisposable
     /// <summary>预览窗格用的大图 Shell 缩略图（PSD / AI / PDF / Office / 文件夹）。</summary>
     public async Task<BitmapSource?> LoadShellPreviewAsync(string path, int size, CancellationToken cancellationToken)
     {
+        if (!await ShareGuard.EnsureReachableAsync(path, cancellationToken: cancellationToken).ConfigureAwait(false)) return null;
         using var scope = ForegroundScope();
         return await _preview.Run(() => ShellThumbnail.Load(path, size), cancellationToken).ConfigureAwait(false);
     }
@@ -232,6 +236,7 @@ public sealed class ThumbnailService : IDisposable
     /// <summary>预览窗格用的大图（图片）：整份读一次，按方向转正，长边不超过 maxEdge。</summary>
     public async Task<(BitmapSource? Image, int Width, int Height)> LoadPreviewImageAsync(string path, int maxEdge, CancellationToken cancellationToken)
     {
+        if (!await ShareGuard.EnsureReachableAsync(path, cancellationToken: cancellationToken).ConfigureAwait(false)) return (null, 0, 0);
         using var scope = ForegroundScope();
         var decoded = await Task.Run(() => ImageCodec.DecodeFile(path, maxEdge), cancellationToken).ConfigureAwait(false);
         return (decoded?.Image, decoded?.Width ?? 0, decoded?.Height ?? 0);
@@ -259,11 +264,14 @@ public sealed class ThumbnailService : IDisposable
         }
         if (diskOnly) return (null, false);
 
+        // 下面都要碰共享盘：先确认它有反应。断开时马上返回（不算失败，恢复后会重试），不让一堆读取全卡在那里
+        if (!await ShareGuard.EnsureReachableAsync(path, cancellationToken: cancellationToken).ConfigureAwait(false)) return (null, false);
+
         // ②½ 全组共用缓存：同事看过的，直接从共享盘上的缓存文件夹拿一张 20 KB 的小图，顺手存一份到本机
-        if (_team is { CanRead: true } team && TeamThumbnailCache.KeyFor(entry) is { } teamKey)
+        if (_team is { CanRead: true } team && team.KeyFor(entry) is { } teamKey)
         {
             // 单独的读取通道 + 3 秒超时：共享盘卡住时不占本机缓存的读取名额，缩略图照常出来
-            var shared = await team.TryReadAsync(teamKey).ConfigureAwait(false);
+            var shared = await team.TryReadAsync(entry, teamKey).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             if (shared?.Image is not null)
             {
@@ -305,7 +313,7 @@ public sealed class ThumbnailService : IDisposable
         EmbeddedThumbnail? embedded = null;
         if (EmbeddedThumbnailLocator.Supports(extension))
         {
-            embedded = await RunIoAsync(() => EmbeddedThumbnailLocator.Locate(path, extension, deepScan), cancellationToken).ConfigureAwait(false);
+            embedded = await RunShareIoAsync(() => EmbeddedThumbnailLocator.Locate(path, extension, deepScan), cancellationToken).ConfigureAwait(false);
             var image = embedded is null ? null : ImageCodec.DecodeEmbedded(embedded);
             if (image is not null)
             {
@@ -337,7 +345,7 @@ public sealed class ThumbnailService : IDisposable
         //  · 文件此刻打不开（共享盘掉线、权限、SMB 抖动）不算失败，是暂时的
         var allLayersTried = deepScan || extension.ToLowerInvariant() is not (".ai" or ".eps");
         if (!allLayersTried) return (dimensionsOnly, false);
-        var reachable = await RunIoAsync(() => File.Exists(path) ? "" : null, cancellationToken).ConfigureAwait(false) is not null;
+        var reachable = await RunShareIoAsync(() => File.Exists(path) ? "" : null, cancellationToken).ConfigureAwait(false) is not null;
         if (!reachable) return (dimensionsOnly, false);
         _ = Task.Run(() => _disk.WriteNegative(key));
         return (dimensionsOnly, true);
@@ -368,7 +376,7 @@ public sealed class ThumbnailService : IDisposable
     /// <summary>写进全组缓存（开了、而且有写权限时）。本机磁盘上的文件不写。</summary>
     private void ShareLater(FileEntry entry, ThumbResult result)
     {
-        if (_team is not { CanWrite: true } team || TeamThumbnailCache.KeyFor(entry) is not { } teamKey) return;
+        if (_team is not { CanWrite: true } team || team.KeyFor(entry) is not { } teamKey) return;
         _ = Task.Run(() => team.Write(teamKey, result));
     }
 
@@ -408,6 +416,7 @@ public sealed class ThumbnailService : IDisposable
 
                 var (entry, key) = next;
                 if (RefineFilter is { } filter && !filter(entry)) continue; // 已经滚走了
+                if (!await ShareGuard.EnsureReachableAsync(entry.FullPath, cancellationToken: _lifetime.Token).ConfigureAwait(false)) continue;
                 ThumbResult? refined = null;
                 try { refined = await _background.Run(() => ImageCodec.DecodeFile(entry.FullPath, ThumbnailSize), _lifetime.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return; }
@@ -415,6 +424,8 @@ public sealed class ThumbnailService : IDisposable
 
                 if (refined?.Image is not { } image)
                 {
+                    // 共享盘刚好断了读不出来，不是图的问题：下次再精修
+                    if (ShareGuard.ProbePath(entry.FullPath) != PathStatus.Exists) continue;
                     _disk.MarkFinal(key); // 解不出来就认了内嵌图，下次不再整份读取
                     continue;
                 }
@@ -478,7 +489,7 @@ public sealed class ThumbnailService : IDisposable
                     cancellation.Token.ThrowIfCancellationRequested();
                     while (Volatile.Read(ref _foreground) > 0) await Task.Delay(250, cancellation.Token).ConfigureAwait(false);
                     if (_disk.IsFull) break;
-                    if (entry.IsOffline) { Interlocked.Increment(ref _prefetchDone); continue; }
+                    if (entry.IsOffline || ShareGuard.IsDown(entry.FullPath)) { Interlocked.Increment(ref _prefetchDone); continue; }
                     var key = ThumbnailDiskCache.KeyFor(entry);
                     if (!_disk.Contains(key))
                     {
@@ -506,6 +517,27 @@ public sealed class ThumbnailService : IDisposable
                 if (Interlocked.CompareExchange(ref _prefetch, null, cancellation) == cancellation) Volatile.Write(ref _prefetchRunning, 0);
             }
         });
+    }
+
+    /// <summary>
+    /// 确认 a、b 是同一份时，本机缩略图统一按哪个地址起名：抽 400 个文件，看哪个地址以前存下的多就用哪个，
+    /// 几万张看过的图不用重新生成。一样多就用 a。会读本机磁盘，后台调用。
+    /// </summary>
+    public string PreferredAddress(IReadOnlyList<FileEntry> entries, string a, string b)
+    {
+        var files = entries.Where(x => IsPrefetchable(x) && (PathRules.IsUnderAny(x.FullPath, new[] { a }) || PathRules.IsUnderAny(x.FullPath, new[] { b }))).ToList();
+        // 整个列表里均匀取，最多 400 个
+        var count = Math.Min(400, files.Count);
+        int hitsA = 0, hitsB = 0;
+        for (var n = 0; n < count; n++)
+        {
+            var i = (int)((long)n * files.Count / count);
+            var path = files[i].FullPath;
+            var relative = path[(PathRules.IsUnderAny(path, new[] { a }) ? a : b).Length..];
+            if (_disk.Contains(ThumbnailDiskCache.KeyFor(a + relative, files[i]))) hitsA++;
+            if (_disk.Contains(ThumbnailDiskCache.KeyFor(b + relative, files[i]))) hitsB++;
+        }
+        return hitsB > hitsA ? b : a;
     }
 
     /// <summary>共享盘在线状态变化：忘掉本次运行记下的失败，并允许预热重新跑一轮。</summary>
@@ -560,11 +592,14 @@ public sealed class ThumbnailService : IDisposable
         entry.Notify(nameof(FileEntry.ResolutionLabel));
     }
 
-    private async Task<T?> RunIoAsync<T>(Func<T?> work, CancellationToken cancellationToken) where T : class
+    private Task<T?> RunIoAsync<T>(Func<T?> work, CancellationToken cancellationToken) where T : class => RunGatedAsync(_io, work, cancellationToken);
+    private Task<T?> RunShareIoAsync<T>(Func<T?> work, CancellationToken cancellationToken) where T : class => RunGatedAsync(_shareIo, work, cancellationToken);
+
+    private static async Task<T?> RunGatedAsync<T>(SemaphoreSlim gate, Func<T?> work, CancellationToken cancellationToken) where T : class
     {
-        await _io.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try { return await Task.Run(work, cancellationToken).ConfigureAwait(false); }
-        finally { _io.Release(); }
+        finally { gate.Release(); }
     }
 
     private void Put(string key, BitmapSource image)

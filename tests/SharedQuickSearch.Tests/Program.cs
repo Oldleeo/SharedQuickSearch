@@ -7,11 +7,11 @@ void Check(string name, bool value)
     if (!value) failures.Add(name);
 }
 
-Check("三斜杠规范化", PathRules.Normalize(@"\\\192.168.10.17\共享素材库\") == @"\\192.168.10.17\共享素材库");
-Check("正斜杠规范化", PathRules.Normalize("//192.168.10.17/共享素材库/14-5") == @"\\192.168.10.17\共享素材库\14-5");
-Check("排除自身", PathRules.IsSameOrChild(@"\\192.168.10.17\产品设计中心\@Recycle", @"\\192.168.10.17\产品设计中心\@Recycle"));
-Check("排除子目录", PathRules.IsSameOrChild(@"\\192.168.10.17\产品设计中心\@Recycle\旧文件\a.psd", @"\\192.168.10.17\产品设计中心\@Recycle"));
-Check("不误排相似目录", !PathRules.IsSameOrChild(@"\\192.168.10.17\产品设计中心\@Recycle-保留", @"\\192.168.10.17\产品设计中心\@Recycle"));
+Check("三斜杠规范化", PathRules.Normalize(@"\\\192.0.2.17\共享素材库\") == @"\\192.0.2.17\共享素材库");
+Check("正斜杠规范化", PathRules.Normalize("//192.0.2.17/共享素材库/14-5") == @"\\192.0.2.17\共享素材库\14-5");
+Check("排除自身", PathRules.IsSameOrChild(@"\\192.0.2.17\产品设计中心\@Recycle", @"\\192.0.2.17\产品设计中心\@Recycle"));
+Check("排除子目录", PathRules.IsSameOrChild(@"\\192.0.2.17\产品设计中心\@Recycle\旧文件\a.psd", @"\\192.0.2.17\产品设计中心\@Recycle"));
+Check("不误排相似目录", !PathRules.IsSameOrChild(@"\\192.0.2.17\产品设计中心\@Recycle-保留", @"\\192.0.2.17\产品设计中心\@Recycle"));
 Check("SKU紧凑匹配", PathRules.CompactForSearch("14-5 主图") == "145主图");
 Check("默认缩略图视图", new AppSettings().ResultView == "LargeIcons");
 Check("默认跟随系统主题", new AppSettings().Theme == "System");

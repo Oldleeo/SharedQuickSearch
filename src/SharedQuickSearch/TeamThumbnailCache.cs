@@ -124,10 +124,13 @@ internal sealed class TeamThumbnailCache
     // ================= 键：统一成 \\服务器\共享 路径 =================
 
     /// <summary>这个文件在全组缓存里的键；本机磁盘上的文件返回 null（别人看不到它，不进全组缓存）。</summary>
-    public static string? KeyFor(FileEntry entry)
+    public string? KeyFor(FileEntry entry) => ToUnc(entry.FullPath) is { } unc ? Hash(UncPaths.WithoutServer(unc, Folder), entry) : null;
+
+    /// <summary>1.13.0 以前的键（带服务器地址）：以前生成好的缩略图还能接着用。</summary>
+    private static string? OldKeyFor(FileEntry entry) => ToUnc(entry.FullPath) is { } unc ? Hash(unc, entry) : null;
+
+    private static string Hash(string unc, FileEntry entry)
     {
-        var unc = ToUnc(entry.FullPath);
-        if (unc is null) return null;
         var text = $"{unc.ToLowerInvariant()}|{entry.LastWriteUtc.Ticks}|{entry.Size}";
         return Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
     }
@@ -143,10 +146,16 @@ internal sealed class TeamThumbnailCache
     /// 从全组缓存读一张（后台）。最多同时 2 个读取；名额被占满（共享盘卡住）时直接当没有，不排队。
     /// 单次超过 3 秒就当没有、暂停 2 分钟；卡住的那次读完后才释放名额，所以卡住最多占 2 个线程。
     /// </summary>
-    public async Task<ThumbResult?> TryReadAsync(string key)
+    public async Task<ThumbResult?> TryReadAsync(FileEntry entry, string key)
     {
         if (!CanRead || !_reads.Wait(0)) return null;
-        var read = Task.Run(() => TryRead(key));
+        var read = Task.Run(() =>
+        {
+            if (TryRead(key) is { } current) return current;
+            if (OldKeyFor(entry) is not { } oldKey || oldKey == key || TryRead(oldKey) is not { } old) return null;
+            _ = Task.Run(() => Write(key, old)); // 换成新的键存一份，另一个地址的同事也能用
+            return old;
+        });
         _ = read.ContinueWith(_ => _reads.Release(), TaskScheduler.Default);
         var finished = await Task.WhenAny(read, Task.Delay(ReadTimeout)).ConfigureAwait(false);
         if (finished == read) return await read.ConfigureAwait(false);

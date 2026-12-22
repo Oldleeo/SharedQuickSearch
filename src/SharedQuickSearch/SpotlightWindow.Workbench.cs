@@ -52,7 +52,7 @@ public partial class SpotlightWindow
         {
             if (workbench == true && !_workbench) ToggleWorkbench();
             Activate();
-            SearchBox.Focus();
+            ReadyToType(fresh: false, showRecents: false);
             return;
         }
         _hiding = false;
@@ -69,12 +69,10 @@ public partial class SpotlightWindow
         if (wantWorkbench) PositionWorkbench(); else PositionOnCursorMonitor();
         BeginAnimation(OpacityProperty, null);
         Opacity = 0;
+        SearchBox.SelectAll(); // 窗口还没显示、输入法还没接上时先选好，接着打字就是替换
         Show();
         Activate();
-        SearchBox.Focus();
-        SearchBox.SelectAll();
-        TryPrefillFromClipboard();
-        if (wantWorkbench && SearchBox.Text.Trim().Length == 0) ShowRecents();
+        ReadyToType(fresh: true, showRecents: wantWorkbench);
 
         var duration = TimeSpan.FromMilliseconds(200);
         BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(140)));
@@ -82,6 +80,34 @@ public partial class SpotlightWindow
         StageScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.97, 1, duration) { EasingFunction = Smooth });
         StageShift.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(wantWorkbench ? 8 : -10, 0, duration) { EasingFunction = Smooth });
         ScheduleThumbnails();
+    }
+
+    private int _readyTicket;
+    private bool _typedSinceSummon;
+
+    /// <summary>
+    /// 窗口出来以后再把光标放进搜索框，然后再填剪贴板内容，分两步、各等一拍。
+    /// 以前 Show、Activate、Focus、改文字全在同一次调用里做完：这时用户如果正用输入法打字，
+    /// 系统会在“交接焦点”的过程中又送来文字，WPF 的文本服务重入会直接让程序崩溃（FailFast，接不住）。
+    /// 连续呼出时只有最后一次生效；用户已经开始打字就不再动他的文字。
+    /// </summary>
+    private void ReadyToType(bool fresh, bool showRecents)
+    {
+        var ticket = ++_readyTicket;
+        _typedSinceSummon = false;
+        bool Stale() => ticket != _readyTicket || !IsVisible || _hiding;
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        {
+            if (Stale()) return;
+            if (!SearchBox.IsKeyboardFocusWithin) SearchBox.Focus();
+            if (!fresh) return;
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+            {
+                if (Stale()) return;
+                if (!_typedSinceSummon) TryPrefillFromClipboard();
+                if (showRecents && SearchBox.Text.Trim().Length == 0) ShowRecents();
+            });
+        });
     }
 
     public void HideAnimated()

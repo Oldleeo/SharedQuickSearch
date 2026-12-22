@@ -16,6 +16,8 @@ public sealed class InstallPreset
 
     public List<string> IndexRoots { get; set; } = new();
     public List<string> ExcludedPaths { get; set; } = new();
+    /// <summary>true = 上面只差服务器地址的目录（同一台 NAS 的几个 IP）就是同一个文件夹，不用每台电脑再核对、再问。</summary>
+    public bool? AddressesAreSame { get; set; }
     /// <summary>全组共用缓存的位置（共享盘上）。不写就自动找（找不到就建）。</summary>
     public string? TeamCacheFolder { get; set; }
     /// <summary>"off" = 不用全组缓存；不写 = 默认开（自动找）。</summary>

@@ -213,8 +213,8 @@ try
     {
         var sku = $"{random.Next(1, 60)}-{random.Next(1, 30)}";
         var name = $"{sku} {words[random.Next(words.Length)]} {random.Next(1, 9)}{exts[random.Next(exts.Length)]}";
-        var parent = $@"\\192.168.10.17\共享素材库\{sku}\{(i % 3 == 0 ? "设计" : "成品")}";
-        entries.Add(new FileEntry { Name = name, FullPath = parent + "\\" + name, ParentPath = parent, RootPath = @"\\192.168.10.17\共享素材库", Extension = Path.GetExtension(name), Size = random.Next(1, 90_000_000), LastWriteUtc = DateTime.UtcNow.AddMinutes(-random.Next(0, 500_000)) });
+        var parent = $@"\\192.0.2.17\共享素材库\{sku}\{(i % 3 == 0 ? "设计" : "成品")}";
+        entries.Add(new FileEntry { Name = name, FullPath = parent + "\\" + name, ParentPath = parent, RootPath = @"\\192.0.2.17\共享素材库", Extension = Path.GetExtension(name), Size = random.Next(1, 90_000_000), LastWriteUtc = DateTime.UtcNow.AddMinutes(-random.Next(0, 500_000)) });
     }
     File.WriteAllText(bigIndex, JsonSerializer.Serialize(entries));
     var perf = new FileIndexService(bigIndex);
@@ -479,6 +479,8 @@ try
     Check("启动确认：拒绝更新目录以外的路径", !UpdateHealth.IsValidLocation(Path.Combine(transactionRoot, "..", $"health-{token}.json"), token, transactionRoot));
 }
 finally { Directory.Delete(transactionRoot, recursive: true); }
+
+await ResilienceTests.RunAsync((name, ok, detail) => Check(name, ok, detail));
 
 Console.WriteLine(failures.Count == 0 ? "ALL PASS" : $"{failures.Count} FAILED: {string.Join(", ", failures)}");
 return failures.Count == 0 ? 0 : 1;

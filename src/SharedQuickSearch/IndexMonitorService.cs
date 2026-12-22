@@ -30,21 +30,27 @@ public sealed class IndexMonitorService : IDisposable
         _debounce = new System.Threading.Timer(_ => _ = FlushAsync(), null, Timeout.Infinite, Timeout.Infinite);
     }
 
+    private int _generation;
+
+    /// <summary>
+    /// （重新）开始监听。可能卡很久（共享盘断开时），只在后台线程调用。
+    /// 所有访问共享盘的步骤都在锁外面做：卡在这里时，Stop / 退出程序不用跟着等。
+    /// 新的监听先开好再换下旧的，中间不留空档，不会漏掉这段时间的变化。
+    /// </summary>
     public void Start(IEnumerable<string> roots, IReadOnlyCollection<string> exclusions)
     {
-        lock (_gate) StartCore(roots, exclusions);
-    }
-
-    private void StartCore(IEnumerable<string> roots, IReadOnlyCollection<string> exclusions)
-    {
-        StopCore();
-        _exclusions = exclusions;
+        int generation;
+        lock (_gate) { generation = ++_generation; _exclusions = exclusions; }
+        var watchers = new List<FileSystemWatcher>();
+        var states = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var root in PathRules.NormalizeDistinct(roots))
         {
-            if (!Directory.Exists(root)) { _rootStates[root] = "离线（使用快照）"; continue; }
+            if (Volatile.Read(ref _generation) != generation) break; // 又有人重新开始了，或者要退出了
+            if (!Directory.Exists(root)) { states[root] = "离线（使用快照）"; continue; }
+            FileSystemWatcher? watcher = null;
             try
             {
-                var watcher = new FileSystemWatcher(root)
+                watcher = new FileSystemWatcher(root)
                 {
                     IncludeSubdirectories = true,
                     InternalBufferSize = 64 * 1024,
@@ -61,11 +67,29 @@ public sealed class IndexMonitorService : IDisposable
                     NeedsReconcile?.Invoke(capturedRoot);
                 };
                 watcher.EnableRaisingEvents = true;
-                _watchers.Add(watcher);
-                _rootStates[root] = "实时监听中";
+                watchers.Add(watcher);
+                states[root] = "实时监听中";
             }
-            catch { _rootStates[root] = "无法监听（使用定时校准）"; }
+            catch
+            {
+                try { watcher?.Dispose(); } catch { }
+                states[root] = "无法监听（使用定时校准）";
+            }
         }
+        List<FileSystemWatcher> retired;
+        lock (_gate)
+        {
+            if (_generation != generation) retired = watchers;
+            else
+            {
+                retired = _watchers.ToList();
+                _watchers.Clear();
+                _watchers.AddRange(watchers);
+                _rootStates.Clear();
+                foreach (var (root, state) in states) _rootStates[root] = state;
+            }
+        }
+        Retire(retired);
     }
 
     private void OnChanged(object sender, FileSystemEventArgs e) => Queue(e.FullPath);
@@ -73,7 +97,7 @@ public sealed class IndexMonitorService : IDisposable
     private void Queue(string path)
     {
         // 全组缩略图缓存在共享盘上不停地写：这些变化不是素材变化，直接丢掉，也不触发防抖
-        if (PathRules.IsInTeamCache(path)) return;
+        if (PathRules.IsInIgnoredFolder(path)) return;
         if (!PathRules.IsExcluded(path, _exclusions)) _changed[PathRules.Normalize(path)] = 0;
         _debounce.Change(650, Timeout.Infinite);
     }
@@ -94,16 +118,29 @@ public sealed class IndexMonitorService : IDisposable
         finally { _flushGate.Release(); }
     }
 
-    public void Stop() { lock (_gate) StopCore(); }
-
-    private void StopCore()
+    /// <summary>停止监听。不等共享盘，界面线程可以直接调用。</summary>
+    public void Stop()
     {
-        foreach (var watcher in _watchers)
+        List<FileSystemWatcher> retired;
+        lock (_gate)
         {
-            try { watcher.EnableRaisingEvents = false; watcher.Dispose(); } catch { }
+            _generation++;
+            retired = _watchers.ToList();
+            _watchers.Clear();
+            _rootStates.Clear();
         }
-        _watchers.Clear();
-        _rootStates.Clear();
+        Retire(retired);
+    }
+
+    /// <summary>关掉监听要关闭共享盘上的句柄，断线时也可能卡住：放到单独的线程上。</summary>
+    private static void Retire(List<FileSystemWatcher> watchers)
+    {
+        if (watchers.Count == 0) return;
+        _ = ShareGuard.OnOwnThread(() =>
+        {
+            foreach (var watcher in watchers) try { watcher.EnableRaisingEvents = false; watcher.Dispose(); } catch { }
+            return true;
+        });
     }
 
     public void Dispose()

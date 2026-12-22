@@ -60,6 +60,8 @@ public sealed class FolderPreviewService
                 : Compose(images, size); // 没冻结的图不能跨线程，少见，就地画
         }
         cancellationToken.ThrowIfCancellationRequested();
+        // 里面有图、只是现在读不到（共享盘断了）：不记成“没有预览”，恢复后再试
+        if (composed is null && info.Samples.Any(x => ShareGuard.IsDown(x.FullPath))) return (null, info);
         _cache[key] = (signature, composed, info);
         Touch(key, size > 256);
         return (composed, info);

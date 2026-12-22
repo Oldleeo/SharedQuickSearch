@@ -85,6 +85,7 @@ public partial class SpotlightWindow : Window
         _host = host;
         InitializeComponent();
         ChipsList.ItemsSource = _chips;
+        TextCompositionManager.AddPreviewTextInputStartHandler(SearchBox, (_, _) => _typedSinceSummon = true); // 输入法开始组字也算在打字
         _searchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(90) };
         _searchTimer.Tick += async (_, _) => { _searchTimer.Stop(); await RunSearchAsync(); };
         _thumbTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(60) };
@@ -164,6 +165,7 @@ public partial class SpotlightWindow : Window
     {
         if (!_host.SettingsData.ClipboardPrefill || SearchBox.Text.Length > 0) return;
         string? text = null;
+        using var step = Diagnostics.Step("读剪贴板（等放剪贴板的程序）");
         try { if (Clipboard.ContainsText()) text = Clipboard.GetText()?.Trim(); } catch { }
         if (string.IsNullOrEmpty(text) || text.Length > 40 || text.Contains('\n') || text == _lastClipboard) return;
         if (!SkuLike.IsMatch(text)) return;
@@ -199,6 +201,7 @@ public partial class SpotlightWindow : Window
 
     private void SearchBox_PreviewTextInput(object sender, TextCompositionEventArgs e)
     {
+        _typedSinceSummon = true;
         // 在网格里直接打字：回到搜索框继续输入
         _gridMode = false;
     }
@@ -217,12 +220,14 @@ public partial class SpotlightWindow : Window
         catch (Exception ex) { ShowStatus("搜索出错：" + ex.Message); return; }
         if (cancellation.IsCancellationRequested || text != SearchBox.Text) return;
         _lastSearchTime = response.Elapsed;
+        Diagnostics.Note($"搜索：{response.TotalMatches} 项，{response.Elapsed.TotalMilliseconds:F0} ms");
         try { ApplyResults(response.Items, response.Query, response, recentTitle: null); }
         catch (Exception ex) { ShowStatus("显示结果出错：" + ex.Message); }
     }
 
     private void ApplyResults(IReadOnlyList<FileEntry> entries, ParsedQuery query, SearchResponse? response, string? recentTitle, bool preserve = false)
     {
+        using var step = Diagnostics.Step($"显示 {entries.Count} 个结果");
         _query = query;
         var previousPath = _current >= 0 && _current < _items.Count ? _items[_current].Entry.FullPath : null;
         var generation = ++_generation;
@@ -612,6 +617,7 @@ public partial class SpotlightWindow : Window
             e.Handled = true;
             return;
         }
+        ShareGuard.Warm(item.Entry.FullPath); // 可能要拖出：先在后台问一声共享盘还在不在
         var modifiers = Keyboard.Modifiers;
         _pressed = item;
         _pressPoint = e.GetPosition(this);
@@ -643,14 +649,28 @@ public partial class SpotlightWindow : Window
         _pressed = null;
     }
 
+    /// <summary>
+    /// 共享盘没反应时不开始拖：拖放期间接收的程序会去读文件，读不到就一直卡着，我们的窗口也得陪着等。
+    /// 只看已知状态，不在这里访问共享盘。
+    /// </summary>
+    private bool CanDrag(IReadOnlyList<FileEntry> entries)
+    {
+        if (!entries.Any(x => ShareGuard.IsDown(x.FullPath))) return true;
+        ShowStatus("共享盘没有反应，现在拖不出来，恢复后再试");
+        return false;
+    }
+
     private void StartDrag(DependencyObject source)
     {
         var entries = SelectedEntries();
-        if (entries.Count == 0) return;
+        if (entries.Count == 0 || !CanDrag(entries)) return;
         _dragging = true;
         try
         {
-            var effect = DragOut.Start(source, entries, new Point(84, 75));
+            DragDropEffects effect;
+            var dragWatch = System.Diagnostics.Stopwatch.StartNew();
+            using (Diagnostics.Step($"拖出 {entries.Count} 个文件（等接收的程序）")) effect = DragOut.Start(source, entries, new Point(84, 75));
+            Diagnostics.Note($"拖出 {entries.Count} 个：{effect}，{dragWatch.ElapsedMilliseconds} ms");
             if (effect.HasFlag(DragDropEffects.Copy))
             {
                 FlashTiles(entries);
@@ -699,30 +719,52 @@ public partial class SpotlightWindow : Window
 
     // ================= 文件操作 =================
 
-    private void OpenSelected()
-    {
-        var entries = SelectedEntries();
-        if (entries.Count == 0) return;
-        try
-        {
-            foreach (var entry in entries.Take(5)) FileActions.Open(entry);
-            _host.RecordRecent(RecentQuery, entries.Take(5));
-            if (!_workbench) HideAnimated();
-        }
-        catch (Exception ex) { ShowStatus("打开失败：" + ex.Message); }
-    }
+    private void OpenSelected() => _ = LaunchAsync(SelectedEntries().Take(5).ToList(), FileActions.OpenAsync, "打开", RecentQuery);
 
     private void RevealSelected()
     {
-        var entry = Current?.Entry;
-        if (entry is null) return;
+        if (Current?.Entry is { } entry) _ = LaunchAsync(new[] { entry }, FileActions.RevealAsync, "定位", RecentQuery);
+    }
+
+    private bool _launching;
+
+    /// <summary>
+    /// 打开 / 定位：检查和启动都在后台，共享盘卡住时窗口照常能用。
+    /// 等的时候底栏写明在等什么；再点不会重复排队。
+    /// </summary>
+    private async Task LaunchAsync(IReadOnlyList<FileEntry> entries, Func<FileEntry, Task> launch, string label, string query)
+    {
+        if (entries.Count == 0) return;
+        if (_launching) { ShowStatus("上一个还在等共享盘响应…", hold: true); return; }
+        _launching = true;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            FileActions.Reveal(entry);
-            _host.RecordRecent(RecentQuery, new[] { entry });
-            if (!_workbench) HideAnimated();
+            // 多选时一起检查，共享盘断开也只等一次
+            var all = Task.WhenAll(entries.Select(launch));
+            if (await Task.WhenAny(all, Task.Delay(350)) != all) ShowStatus("正在等共享盘响应…", hold: true);
+            await all;
+            Diagnostics.Note($"{label} {entries.Count} 个：成功，{watch.ElapsedMilliseconds} ms");
+            HideStatus();
+            _host.RecordRecent(query, entries);
+            // 等了很久才打开的话，用户多半已经在搜别的了，不替他收起
+            if (!_workbench && watch.Elapsed < TimeSpan.FromSeconds(2)) HideAnimated();
         }
-        catch (Exception ex) { ShowStatus("定位失败：" + ex.Message); }
+        catch (Exception ex)
+        {
+            Diagnostics.Note($"{label}失败：{ex.GetType().Name}，{watch.ElapsedMilliseconds} ms");
+            ShowStatus($"{label}失败：{ex.Message}");
+        }
+        finally { _launching = false; }
+    }
+
+    /// <summary>共享盘恢复了：之前没出来的缩略图重新加载。</summary>
+    public void RetryThumbnails()
+    {
+        _plainFolders.Clear();
+        if (IsVisible) ScheduleThumbnails();
+        foreach (var item in ActiveTray.ToList())
+            if (item.Entry.Thumbnail is null) _ = LoadThumbnailAsync(item.Entry, CancellationToken.None);
     }
 
     private void CopyFiles()
@@ -770,14 +812,15 @@ public partial class SpotlightWindow : Window
         }
     }
 
-    private void ShowStatus(string message)
+    /// <param name="hold">一直显示，直到下一条提示或 HideStatus（正在等的时候用）。</param>
+    private void ShowStatus(string message, bool hold = false)
     {
         FooterStatusText.Text = message;
         FooterStatus.Visibility = Visibility.Visible;
         FooterStatus.BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(140)));
         FooterHints.BeginAnimation(OpacityProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(100)));
         _statusTimer.Stop();
-        _statusTimer.Start();
+        if (!hold) _statusTimer.Start();
     }
 
     private void HideStatus()

@@ -6,6 +6,7 @@
         Style="{StaticResource WindowBase}"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent" ResizeMode="NoResize"
         ShowInTaskbar="False" Topmost="True" ShowActivated="True"
+        InputMethod.IsInputMethodEnabled="False"
         Deactivated="Window_Deactivated" PreviewKeyDown="Window_PreviewKeyDown">
     <Window.Resources>
         <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas, Microsoft YaHei UI</FontFamily>
@@ -212,7 +213,7 @@
                     <Border x:Name="HeaderDrag" Grid.ColumnSpan="7" Background="Transparent" MouseLeftButtonDown="Header_MouseLeftButtonDown"/>
                     <TextBlock Text="&#xE721;" Style="{StaticResource Icon}" FontSize="19" Foreground="{DynamicResource AccentBrush}" IsHitTestVisible="False"/>
                     <TextBlock x:Name="SearchHint" Grid.Column="1" Text="搜索 SKU、文件名或拼音首字母" FontSize="21" VerticalAlignment="Center" Foreground="{DynamicResource TextTertiaryBrush}" IsHitTestVisible="False"/>
-                    <TextBox x:Name="SearchBox" Grid.Column="1" Style="{StaticResource BareTextBox}" FontSize="21" FontWeight="Medium" VerticalContentAlignment="Center"
+                    <TextBox x:Name="SearchBox" Grid.Column="1" InputMethod.IsInputMethodEnabled="True" Style="{StaticResource BareTextBox}" FontSize="21" FontWeight="Medium" VerticalContentAlignment="Center"
                              TextChanged="SearchBox_TextChanged" PreviewKeyDown="SearchBox_PreviewKeyDown" PreviewTextInput="SearchBox_PreviewTextInput"/>
                     <TextBlock x:Name="StatsText" Grid.Column="2" FontSize="11" FontFamily="{StaticResource MonoFont}" Foreground="{DynamicResource TextTertiaryBrush}" VerticalAlignment="Center" Margin="12,0,14,0" IsHitTestVisible="False"/>
                     <Border Grid.Column="3" Width="1" Height="26" Background="{DynamicResource StrokeBrush}" IsHitTestVisible="False"/>

@@ -78,6 +78,7 @@ public partial class MainWindow : Window
             ThemeManager.Apply(SettingsData.Theme);
         }
 
+        RefreshGroups();
         _thumbnailService = new ThumbnailService(SettingsData.ThumbnailCacheLimitMb, SettingsData.ThumbnailCacheFolder) { PrefetchEnabled = SettingsData.ThumbnailPrefetch };
         // 全组缓存：先用上次的位置（关掉了就不用），启动后再在后台确认 / 自动找
         _thumbnailService.SetTeamFolder(TeamCacheModes.Normalize(SettingsData.TeamCacheMode) == TeamCacheModes.Off ? null : SettingsData.TeamCacheFolder);
@@ -131,6 +132,8 @@ public partial class MainWindow : Window
             _quickReconcileTimer.Interval = wait;
             _quickReconcileTimer.Start();
         });
+        ShareGuard.WentDown += OnShareDown;
+        ShareGuard.Recovered += OnShareRecovered;
         _recentSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
         _recentSaveTimer.Tick += (_, _) => { _recentSaveTimer.Stop(); try { SettingsStore.Save(SettingsData); } catch { } };
         _videoTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
@@ -139,6 +142,16 @@ public partial class MainWindow : Window
         _thumbnailTimer.Tick += (_, _) => { _thumbnailTimer.Stop(); LoadVisibleThumbnails(); };
         _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1900) };
         _toastTimer.Tick += (_, _) => { _toastTimer.Stop(); HideToast(); };
+        // 填了备用地址时，每 30 秒在后台问一声现在用的地址：断了马上换，不用等用户点了才发现
+        _addressTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+        _addressTimer.Tick += (_, _) =>
+        {
+            if (!HasAlternates) return;
+            foreach (var root in ActiveRoots) ShareGuard.Warm(root);
+            // 还有没下结论的也再看一次（情况没变时 10 分钟内不会真的去读）
+            if (ActiveRoots.Any(ShareGuard.IsDown) || Pending.Count > 0) _ = ChooseAndContinueAsync();
+        };
+        _addressTimer.Start();
         _prefetchTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
         _prefetchTimer.Tick += (_, _) => UpdatePrefetchText();
 
@@ -165,6 +178,8 @@ public partial class MainWindow : Window
         base.OnSourceInitialized(e);
         WindowEffects.Apply(this, ThemeManager.IsDarkActive);
         InitializeTray();
+        StartHangWatch();
+        Diagnostics.Note($"启动 {UpdateService.CurrentVersion}");
         RegisterGlobalHotkey(showFailure: false);
         _ = InitializeDataAsync();
         _updates = new UpdateService(() => SettingsData.UpdateFeed, CanApplyUpdateNow, ApplyUpdate);
@@ -188,7 +203,7 @@ public partial class MainWindow : Window
         if (_initialized) return;
         _initialized = true;
         SetStatus("正在载入本地索引…", busy: true);
-        var count = await _index.LoadAsync(SettingsData.ExcludedPaths);
+        var count = await _index.LoadAsync(ActiveExclusions);
         IndexLoaded = true;
         UpdateIndexSummary(count);
         await RefreshResultsAsync();
@@ -200,6 +215,8 @@ public partial class MainWindow : Window
         else if (count == 0) SetStatus("索引目录已配置，等待首次扫描");
         else SetStatus($"已载入 {count:N0} 条索引，可以开始搜索");
 
+        // 同一个目录填了几个地址：先挑一个能用的
+        var addressChanged = await ChooseAddressesAsync();
         // 共享盘在线检查放到后台：NAS 离线时 Directory.Exists 可能卡几十秒，不能堵住界面。
         await RefreshRootStateAsync();
         StartRealtimeMonitoring();
@@ -207,6 +224,7 @@ public partial class MainWindow : Window
         _teamConfigTask = ConfigureTeamCacheAsync(rediscover: false);
         // 1.10 以前的旧索引迁移时去掉了一些条目：马上在后台完整扫一遍补回来，不等 2 小时后的定时校准
         if (_index.NeedsFullScan && count > 0) MarkFullScanOwed();
+        if (addressChanged && count > 0) _ = ContinueAfterAsync(true);
         // 还欠一次完整扫描（上次用了共享索引或迁移了旧索引，扫到一半被关掉 / 被更新重启）：接着做
         if (SettingsData.FullScanOwed && count > 0 && SettingsData.IndexRoots.Count > 0) _ = RebuildIndexAsync(silent: true, full: true);
         // 设置好了但还没有索引（上次没扫完、或者刚从旧版本升级上来换了索引文件）：先拿同事的，没有再自己扫
@@ -238,7 +256,7 @@ public partial class MainWindow : Window
         {
             // 上次的那个没权限了：找的时候跳过它，不然又会找回它
             var skip = _thumbnailService.Team is { State: TeamCacheState.NoPermission } failed ? failed.Folder : null;
-            var found = await TeamCacheLocator.FindOrCreateAsync(SettingsData.IndexRoots.ToArray(), create: true, skip);
+            var found = await TeamCacheLocator.FindOrCreateAsync(ActiveRoots.ToArray(), create: true, skip);
             if (found is null) return; // 共享盘离线或者都没权限：保持原样，下次启动再找
             var folder = TeamThumbnailCache.NormalizeFolder(found);
             if (!string.Equals(folder, SettingsData.TeamCacheFolder, StringComparison.OrdinalIgnoreCase))
@@ -279,18 +297,20 @@ public partial class MainWindow : Window
         await RebuildIndexAsync();
     }
 
-    private (IReadOnlyList<RootMapping> Roots, List<string> Exclusions)? SharedIndexScope()
+    private (IReadOnlyList<RootMapping> Roots, List<string> Exclusions)? SharedIndexScope(string cacheFolder)
     {
-        var roots = TeamIndexShare.MapRoots(SettingsData.IndexRoots, root => UncPaths.ToUnc(PathRules.Normalize(root)));
+        // 和缓存同一台服务器的目录不带地址：用不同 IP 访问同一台 NAS 的同事也能互相用
+        string? Shared(string path) => UncPaths.ToUnc(PathRules.Normalize(path)) is { } unc ? UncPaths.WithoutServer(unc, cacheFolder) : null;
+        var roots = TeamIndexShare.MapRoots(ActiveRoots, Shared);
         if (roots is null) return null;
-        var exclusions = SettingsData.ExcludedPaths.Select(x => UncPaths.ToUnc(PathRules.Normalize(x))).Where(x => x is not null).Select(x => x!).ToList();
+        var exclusions = PathRules.NormalizeDistinct(SettingsData.ExcludedPaths.Select(x => RootAddresses.ToActive(PathRules.Normalize(x), _groups))).Select(Shared).Where(x => x is not null).Select(x => x!).ToList();
         return (roots, exclusions);
     }
 
     private async Task<bool> TryImportSharedIndexAsync()
     {
         if (await WaitTeamStateAsync() is not (TeamCacheState.ReadWrite or TeamCacheState.ReadOnly)) return false;
-        if (_thumbnailService.Team is not { } team || SharedIndexScope() is not { } scope) return false;
+        if (_thumbnailService.Team is not { } team || await Task.Run(() => SharedIndexScope(team.Folder)) is not { } scope) return false;
         SetStatus("正在拿同事扫好的索引…", busy: true);
         try
         {
@@ -299,11 +319,11 @@ public partial class MainWindow : Window
             if (await Task.WhenAny(fetch, Task.Delay(TimeSpan.FromSeconds(90))) != fetch || await fetch is not { } shared) return false;
             // 发布的人权限可能比我大：先把前两层里我看不到的文件夹整枝去掉，再让它能搜
             SetStatus("正在核对文件夹权限…", busy: true);
-            var roots = SettingsData.IndexRoots.ToArray();
+            var roots = ActiveRoots.ToArray();
             var filter = Task.Run(() => TeamIndexShare.FilterVisible(shared.Entries, roots, path => { try { return Directory.Exists(path); } catch { return false; } }));
             if (await Task.WhenAny(filter, Task.Delay(TimeSpan.FromSeconds(60))) != filter) return false; // 共享盘太慢：自己扫
             var (visible, _) = await filter;
-            var count = await _index.ImportAsync(visible, SettingsData.ExcludedPaths);
+            var count = await _index.ImportAsync(visible, ActiveExclusions);
             if (count == 0) return false;
             UpdateIndexSummary(_index.Count);
             await RefreshResultsAsync();
@@ -330,18 +350,312 @@ public partial class MainWindow : Window
     {
         // 这台电脑设成“不共享我的索引”（权限比别人大）：只用别人的，不发布
         if (!SettingsData.PublishSharedIndex) return;
-        if (_thumbnailService.Team is not { CanWrite: true } team || _offlineRoots > 0 || SharedIndexScope() is not { } scope) return;
+        if (_thumbnailService.Team is not { CanWrite: true } team || _offlineRoots > 0) return;
         var entries = _index.SnapshotEntries();
         _ = Task.Run(() =>
         {
             try
             {
+                if (SharedIndexScope(team.Folder) is not { } scope) return;
                 if (TeamIndexShare.ShouldPublish(team.Folder, scope.Roots, scope.Exclusions, TimeSpan.FromHours(6)))
                     TeamIndexShare.Publish(team.Folder, entries, scope.Roots, scope.Exclusions, UpdateService.CurrentVersion);
             }
             catch { }
         });
     }
+
+    // ================= 诊断信息 =================
+
+    private HangWatch? _hangWatch;
+    private Task<string>? _copyingDiagnostics;
+
+    private void StartHangWatch()
+    {
+        var uiThread = DiagnosticsReport.CurrentThreadId();
+        _hangWatch = new HangWatch(DiagnosticsReport.HangLog, action => Dispatcher.BeginInvoke(action, DispatcherPriority.Normal), () => DiagnosticsReport.DescribeThread(uiThread));
+    }
+
+    /// <summary>收集诊断信息放进剪贴板，返回给用户看的一句话。收集中再点不会重复做。</summary>
+    public Task<string> CopyDiagnosticsAsync()
+    {
+        if (_copyingDiagnostics is { IsCompleted: false } running) return running;
+        return _copyingDiagnostics = CopyDiagnosticsCoreAsync();
+    }
+
+    private async Task<string> CopyDiagnosticsCoreAsync()
+    {
+        try
+        {
+            var status = StatusMessage;
+            var report = await Task.Run(() => DiagnosticsReport.BuildAsync(SettingsData, _index, _thumbnailService, _monitor, status));
+            // 剪贴板可能正被别的程序占着：试几次
+            for (var attempt = 0; attempt < 5; attempt++)
+            {
+                try { Clipboard.SetText(report); return "诊断信息已复制，到微信里粘贴发出去就行"; }
+                catch { await Task.Delay(200); }
+            }
+            var file = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "共享速搜诊断信息.txt");
+            await File.WriteAllTextAsync(file, report, Encoding.UTF8);
+            return "剪贴板被别的程序占用，已存到桌面：共享速搜诊断信息.txt";
+        }
+        catch (Exception ex) { return "收集失败：" + ex.Message; }
+    }
+
+    private async Task CopyDiagnosticsFromTrayAsync()
+    {
+        try { ShowBalloon(3000, "正在收集诊断信息", "最多十几秒", Forms.ToolTipIcon.None); } catch { }
+        var message = await CopyDiagnosticsAsync();
+        try { ShowBalloon(5000, "共享速搜", message, Forms.ToolTipIcon.None); } catch { }
+    }
+
+    // ================= 同一个目录的几个地址 =================
+
+    private readonly DispatcherTimer _addressTimer;
+    private IReadOnlyList<RootGroup> _groups = Array.Empty<RootGroup>();
+
+    private IReadOnlyList<string> TypedRoots => PathRules.NormalizeDistinct(SettingsData.IndexRoots);
+    /// <summary>真正拿去扫描、监听的目录：确认是同一个目录的几个地址只取现在在用的那个。</summary>
+    private IReadOnlyList<string> ActiveRoots => ActiveGroups.Select(x => x.Active).ToList();
+    private IReadOnlyList<RootGroup> ActiveGroups => _groups.Where(x => !_standby.Contains(x.Active)).ToList();
+    // 待核对、连不上、索引里也没有它的东西：先放一边，不扫描不监听
+    private IReadOnlyDictionary<string, string> _identities = new Dictionary<string, string>();
+    private HashSet<string> _standby = new(StringComparer.OrdinalIgnoreCase);
+    private IReadOnlyList<(string A, string B, string Key)> Pending => RootAddresses.PendingPairs(TypedRoots, SettingsData.ConfirmedServers, SettingsData.DifferentServers);
+    /// <summary>排除目录不管按哪个地址填的，对它所有可能的地址都生效。</summary>
+    private IReadOnlyList<string> ActiveExclusions => RootAddresses.ExpandExclusions(PathRules.NormalizeDistinct(SettingsData.ExcludedPaths), TypedRoots, SettingsData.DifferentServers, _identities);
+    /// <summary>填了只差服务器地址的目录。</summary>
+    private bool HasAlternates { get { var roots = TypedRoots; return roots.Any(a => roots.Any(b => RootAddresses.PairKey(a, b) is not null)); } }
+
+    private void RefreshGroups()
+    {
+        _groups = RootAddresses.Group(TypedRoots, SettingsData.ActiveAddresses, SettingsData.ConfirmedServers, SettingsData.DifferentServers);
+        _identities = RootAddresses.EffectiveIdentities(TypedRoots, SettingsData.AddressIdentities, SettingsData.ConfirmedServers, SettingsData.DifferentServers);
+        RootAddresses.SetIdentities(_identities);
+    }
+
+    private Task<bool>? _choosing;
+    private bool _switching; // 正在改索引里的路径：这时不能开始扫描
+
+    /// <summary>
+    /// 核对还没有结论的地址，确认是同一份的合并；再给每个目录挑一个能用的地址。
+    /// 现在用的还通就不换（不来回跳），断了才换到别的。返回 true = 有变化，要在后台快速核对一遍索引。
+    /// </summary>
+    private Task<bool> ChooseAddressesAsync()
+    {
+        if (_choosing is { IsCompleted: false } running) return running;
+        return _choosing = HasAlternates ? ChooseAddressesCoreAsync() : Task.FromResult(false);
+    }
+
+    private async Task<bool> ChooseAddressesCoreAsync()
+    {
+        var changed = false;
+        foreach (var (a, b, key) in Pending)
+        {
+            switch (await CheckPairAsync(a, b))
+            {
+                case Evidence.Same:
+                    await ConfirmSameAsync(a, b, key);
+                    Diagnostics.Note($"确认是同一份：{a} 和 {b}");
+                    changed = true;
+                    break;
+                case Evidence.Different:
+                    SettingsData.DifferentServers.Add(key);
+                    Diagnostics.Note($"内容不一样，当成两个目录：{a} 和 {b}");
+                    changed = true;
+                    break;
+                default:
+                    Diagnostics.Note($"还不能确认是不是同一份，先分开：{a} 和 {b}");
+                    break;
+            }
+        }
+        if (changed) { RefreshGroups(); SaveSettingsSoon(); }
+        var pending = Pending;
+        var standby = pending.Count == 0 ? new HashSet<string>() : await Task.Run(() => RootAddresses.Standby(pending, x => !ShareGuard.IsDown(x), x => _index.HasAnyUnder(new[] { x })));
+        if (!standby.SetEquals(_standby)) { _standby = new(standby, StringComparer.OrdinalIgnoreCase); changed = true; }
+        if (pending.Count > 0) AskAboutAddresses(pending[0].A, pending[0].B);
+
+        foreach (var group in _groups.Where(x => x.All.Count > 1).ToList())
+        {
+            var active = group.Active;
+            var target = active;
+            if (!await ShareGuard.EnsureReachableAsync(active))
+                foreach (var other in group.All)
+                    if (other != active && await ShareGuard.EnsureReachableAsync(other)) { target = other; break; }
+            // 索引里别的地址写的路径（刚合并、现在用的断了、或者上次换地址以后索引没来得及存盘）统一搬过去
+            var moved = true;
+            foreach (var other in group.All)
+                if (other != target && await Task.Run(() => _index.HasAnyUnder(new[] { other })))
+                {
+                    if (await MoveIndexAsync(other, target)) changed = true;
+                    else moved = false; // 有扫描卡着停不下来：30 秒后再来
+                }
+            if (!moved || target == active) continue;
+            UseAddress(active, target);
+            changed = true;
+        }
+        return changed;
+    }
+
+    // 上次没下结论的配对：情况没变就 10 分钟后再核对，不反复去读共享盘
+    private readonly Dictionary<string, (DateTime At, bool A, bool B)> _pairChecked = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// 只有共享探针（一边写、另一边读到）能证明是同一个文件夹，才自动合并。
+    /// 抽查文件只用来发现“不同”：抽查全一样的也可能是镜像或备份盘，要请用户确认。只通一边时只能比索引里记的大小和时间，同样不算证明。
+    /// </summary>
+    private async Task<Evidence> CheckPairAsync(string a, string b)
+    {
+        var aAlive = await ShareGuard.EnsureReachableAsync(a);
+        var bAlive = await ShareGuard.EnsureReachableAsync(b);
+        if (!aAlive && !bAlive) return Evidence.Unsure;
+        var pair = RootAddresses.PairKey(a, b)!;
+        if (_pairChecked.TryGetValue(pair, out var last) && last.A == aAlive && last.B == bAlive && DateTime.UtcNow - last.At < TimeSpan.FromMinutes(10)) return Evidence.Unsure;
+        _pairChecked[pair] = (DateTime.UtcNow, aAlive, bAlive);
+        var cache = TeamCacheModes.Normalize(SettingsData.TeamCacheMode) == TeamCacheModes.Off ? "" : SettingsData.TeamCacheFolder;
+        var check = ShareGuard.OnOwnThread(() =>
+        {
+            if (!aAlive || !bAlive) return Likely(aAlive ? _index.LooksSame(b, a) : _index.LooksSame(a, b));
+            var cacheA = UncPaths.ChangeServer(cache, b, a);
+            var cacheB = UncPaths.ChangeServer(cacheA, a, b);
+            return cache.Length > 0 && cacheA != cacheB && RootAddresses.ProveSameFolder(a, b, cacheA, cacheB) ? Evidence.Same : Likely(RootAddresses.Verify(a, b));
+        });
+        static Evidence Likely(Evidence sampled)
+        {
+            if (sampled != Evidence.Same) return sampled;
+            Diagnostics.Note("抽查的文件都一样，但不能证明是同一个文件夹，等用户确认");
+            return Evidence.Unsure;
+        }
+        return await Task.WhenAny(check, Task.Delay(TimeSpan.FromSeconds(60))) == check ? await check : Evidence.Unsure;
+    }
+
+    /// <summary>普通提示：点它不做什么（盖掉前一条“点这里去设置”）。</summary>
+    private void ShowBalloon(int milliseconds, string title, string text, Forms.ToolTipIcon icon)
+    {
+        _balloonOpensSettings = false;
+        _trayIcon?.ShowBalloonTip(milliseconds, title, text, icon);
+    }
+
+    private bool _askedAddresses;
+    private bool _balloonOpensSettings;
+
+    /// <summary>软件自己确认不了（比如这台电脑只连得上其中一个）：请用户说一声。每次运行只提示一次。</summary>
+    private void AskAboutAddresses(string a, string b)
+    {
+        if (_askedAddresses || _trayIcon is null) return;
+        _askedAddresses = true;
+        _balloonOpensSettings = true;
+        try { _trayIcon.ShowBalloonTip(10000, "这两个地址是同一个文件夹吗？", $"{a}\n{b}\n点这里到设置里选一下，选好以后看过的缩略图能接着用。", Forms.ToolTipIcon.None); } catch { }
+    }
+
+    private async Task ConfirmSameAsync(string a, string b, string key)
+    {
+        if (!SettingsData.AddressIdentities.ContainsKey(a.ToLowerInvariant()) && !SettingsData.AddressIdentities.ContainsKey(b.ToLowerInvariant()))
+        {
+            var preferred = await Task.Run(() => _thumbnailService.PreferredAddress(_index.SnapshotEntries(), a, b));
+            if (preferred == b) (a, b) = (b, a);
+        }
+        if (!SettingsData.ConfirmedServers.Contains(key)) SettingsData.ConfirmedServers.Add(key);
+        SettingsData.DifferentServers.Remove(key);
+        RootAddresses.ShareIdentity(SettingsData.AddressIdentities, a, b);
+    }
+
+    /// <summary>停掉监听和扫描，把索引里 from 的路径改成 to。返回 false = 扫描停不下来，没改。</summary>
+    private async Task<bool> MoveIndexAsync(string from, string to)
+    {
+        _switching = true;
+        try
+        {
+            _monitor.Stop(); // 旧地址的监听不能再往索引里写
+            if (_indexCancellation is not null)
+            {
+                // 扫到一半的停掉，改好以后接着做
+                if ((!_silentRebuild || _silentFullRebuild) && _index.Count > 0) MarkFullScanOwed();
+                _indexCancellation.Cancel();
+                var deadline = DateTime.UtcNow.AddSeconds(60);
+                while (_indexCancellation is not null && DateTime.UtcNow < deadline) await Task.Delay(100);
+                if (_indexCancellation is not null) { StartRealtimeMonitoring(); return false; }
+                _monitor.Stop(); // 扫描收尾时又开了一次
+            }
+            await _index.MoveRootAsync(from, to, ActiveExclusions);
+            _spotlight?.MoveTray(path => UncPaths.Rewrite(path, from, to) ?? path);
+            return true;
+        }
+        finally { _switching = false; }
+    }
+
+    private void UseAddress(string from, string to)
+    {
+        SettingsData.ActiveAddresses.RemoveAll(x => x.Equals(from, StringComparison.OrdinalIgnoreCase));
+        SettingsData.ActiveAddresses.Add(to);
+        RefreshGroups();
+        if (SettingsData.TeamCacheFolder.Length > 0)
+        {
+            SettingsData.TeamCacheFolder = UncPaths.ChangeServer(SettingsData.TeamCacheFolder, from, to);
+            if (TeamCacheModes.Normalize(SettingsData.TeamCacheMode) != TeamCacheModes.Off) _thumbnailService.SetTeamFolder(SettingsData.TeamCacheFolder);
+        }
+        SaveSettingsSoon();
+        Diagnostics.Note($"自动换地址：{from} → {to}");
+        SetStatus($"{ShareGuard.RootOf(from)} 连不上，已自动换到 {ShareGuard.RootOf(to)}");
+    }
+
+    private async Task ChooseAndContinueAsync()
+    {
+        if (_choosing is { IsCompleted: false }) return; // 已经在挑了，由那一次负责后续
+        try { await ContinueAfterAsync(await ChooseAddressesAsync()); }
+        catch (Exception ex) { Diagnostics.Note("换地址失败：" + ex.GetType().Name); }
+    }
+
+    /// <summary>地址有变化以后：缩略图重新加载，后台快速核对（新出现的目录会列全，没变的沿用）。</summary>
+    private async Task ContinueAfterAsync(bool changed)
+    {
+        if (!changed) return;
+        _thumbnailService.ResetFailures();
+        await RefreshRootStateAsync();
+        if (_spotlight is not null) { await _spotlight.RefreshAsync(); _spotlight.RetryThumbnails(); }
+        if (_index.Count == 0) await StartFirstIndexAsync();
+        else await RebuildIndexAsync(silent: true, full: SettingsData.FullScanOwed);
+    }
+
+    // ================= 共享盘断开 / 恢复 =================
+
+    private bool UsesShare(string shareRoot) => ActiveRoots.Any(x => string.Equals(ShareGuard.RootOf(x), shareRoot, StringComparison.OrdinalIgnoreCase));
+
+    private void OnShareDown(string shareRoot)
+    {
+        Diagnostics.Note($"共享盘没有反应：{shareRoot}");
+        Dispatcher.InvokeAsync(() => ShowShareDown(shareRoot));
+    }
+
+    private void ShowShareDown(string shareRoot)
+    {
+        if (UsesShare(shareRoot)) SetStatus($"{shareRoot} 没有反应，搜索照常能用，恢复后自动重连", warning: true);
+        if (UsesShare(shareRoot) && HasAlternates) _ = ChooseAndContinueAsync();
+    }
+
+    private void OnShareRecovered(string shareRoot) => Dispatcher.InvokeAsync(async () =>
+    {
+        Diagnostics.Note($"共享盘恢复：{shareRoot}");
+        // 有没下结论的地址：不管恢复的是哪一个，都马上重新核对，不用重启
+        if (Pending.Count > 0) await ChooseAndContinueAsync();
+        if (!UsesShare(shareRoot))
+        {
+            // 恢复的是备用地址：现在用的那个要是断着，就换过去
+            if (HasAlternates) await ChooseAndContinueAsync();
+            return;
+        }
+        SetStatus($"{shareRoot} 已恢复");
+        _thumbnailService.ResetFailures();
+        await RefreshRootStateAsync(); // 先去掉“离线”标记，缩略图才会重新去读共享盘
+        _spotlight?.RetryThumbnails();
+        StartRealtimeMonitoring(); // 断线后旧的监听已经失效
+        StartThumbnailPrefetch();
+        // 断开期间的变化监听不到：过一会儿快速校准一次
+        // 网络反复断断续续时最多 5 分钟一次，不给刚恢复的 NAS 添负担
+        if (_quickReconcileTimer.IsEnabled) return;
+        var due = _lastOverflowReconcile + TimeSpan.FromMinutes(5) - DateTime.UtcNow;
+        _quickReconcileTimer.Interval = due > TimeSpan.FromSeconds(20) ? due : TimeSpan.FromSeconds(20);
+        _quickReconcileTimer.Start();
+    });
 
     // ================= 缩略图后台预热 =================
 
@@ -354,7 +668,17 @@ public partial class MainWindow : Window
             UpdatePrefetchText();
             return;
         }
-        _thumbnailService.StartPrefetch(_index.SnapshotEntries());
+        _ = StartPrefetchAsync();
+    }
+
+    private async Task StartPrefetchAsync()
+    {
+        IReadOnlyList<FileEntry> entries = _index.SnapshotEntries();
+        // 还没确认是不是同一份的地址不预热：确认以后多半能用上以前存的，现在做就是白白生成第二套
+        var unsettled = Pending.SelectMany(x => new[] { x.A, x.B }).Distinct().ToArray();
+        if (unsettled.Length > 0) entries = await Task.Run(() => entries.Where(x => !PathRules.IsUnderAny(x.FullPath, unsettled)).ToList());
+        if (!SettingsData.ThumbnailPrefetch) return;
+        _thumbnailService.StartPrefetch(entries);
         _prefetchTimer.Start();
     }
 
@@ -386,6 +710,10 @@ public partial class MainWindow : Window
         _thumbnailCancellation?.Cancel();
         _previewCancellation?.Cancel();
         StopVideo();
+        _hangWatch?.Dispose();
+        _addressTimer.Stop();
+        ShareGuard.WentDown -= OnShareDown;
+        ShareGuard.Recovered -= OnShareRecovered;
         _globalHotkey.Dispose();
         _monitor.Dispose();
         _reconcileTimer.Stop();
@@ -430,7 +758,7 @@ public partial class MainWindow : Window
 
     private void ApplyUpdate(UpdateManifest manifest, string path)
     {
-        try { _trayIcon?.ShowBalloonTip(2500, $"正在更新到 {manifest.Version}", "几秒后自动重新打开，不用管它。", Forms.ToolTipIcon.None); } catch { }
+        try { ShowBalloon(2500, $"正在更新到 {manifest.Version}", "几秒后自动重新打开，不用管它。", Forms.ToolTipIcon.None); } catch { }
         App.StartUpdater(path, show: false);
         ExitApplication();
     }
@@ -448,7 +776,7 @@ public partial class MainWindow : Window
                     : $"按 {SettingsData.GlobalHotkey} 呼出。设置 → 关于 里可以看到更新状态。";
         Dispatcher.InvokeAsync(() =>
         {
-            try { _trayIcon?.ShowBalloonTip(6000, $"共享速搜已更新到 {UpdateService.CurrentVersion}", news, Forms.ToolTipIcon.None); }
+            try { ShowBalloon(6000, $"共享速搜已更新到 {UpdateService.CurrentVersion}", news, Forms.ToolTipIcon.None); }
             catch { }
         }, DispatcherPriority.ApplicationIdle);
     }
@@ -1136,7 +1464,7 @@ public partial class MainWindow : Window
     private void ResultsList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
         if (e.OriginalSource is DependencyObject source && ItemsControl.ContainerFromElement((ItemsControl)sender, source) is ListBoxItem)
-            RunAction(FileActions.Open, "打开");
+            RunAction(FileActions.OpenAsync, "打开");
     }
 
     private void Results_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
@@ -1146,22 +1474,23 @@ public partial class MainWindow : Window
             list.SelectedItem = list.ItemContainerGenerator.ItemFromContainer(container);
     }
 
-    private void OpenButton_Click(object sender, RoutedEventArgs e) => RunAction(FileActions.Open, "打开");
-    private void RevealButton_Click(object sender, RoutedEventArgs e) => RunAction(FileActions.Reveal, "定位");
+    private void OpenButton_Click(object sender, RoutedEventArgs e) => RunAction(FileActions.OpenAsync, "打开");
+    private void RevealButton_Click(object sender, RoutedEventArgs e) => RunAction(FileActions.RevealAsync, "定位");
     private void CopyItemButton_Click(object sender, RoutedEventArgs e) => RunBatchAction(FileActions.CopyItems, "复制文件", n => n == 1 ? "文件已复制，可直接粘贴" : $"已复制 {n} 个文件");
     private void CopyPathButton_Click(object sender, RoutedEventArgs e) => RunBatchAction(FileActions.CopyPaths, "复制路径", n => n == 1 ? "路径已复制" : $"已复制 {n} 条路径");
-    private void OpenMenu_Click(object sender, RoutedEventArgs e) => RunAction(FileActions.Open, "打开");
-    private void RevealMenu_Click(object sender, RoutedEventArgs e) => RunAction(FileActions.Reveal, "定位");
+    private void OpenMenu_Click(object sender, RoutedEventArgs e) => RunAction(FileActions.OpenAsync, "打开");
+    private void RevealMenu_Click(object sender, RoutedEventArgs e) => RunAction(FileActions.RevealAsync, "定位");
     private void CopyItemMenu_Click(object sender, RoutedEventArgs e) => CopyItemButton_Click(sender, e);
     private void CopyPathMenu_Click(object sender, RoutedEventArgs e) => CopyPathButton_Click(sender, e);
     private void CopyNameMenu_Click(object sender, RoutedEventArgs e) => RunBatchAction(FileActions.CopyNames, "复制名称", n => n == 1 ? "名称已复制" : $"已复制 {n} 个名称");
 
-    private void RunAction(Action<FileEntry> action, string label)
+    private async void RunAction(Func<FileEntry, Task> action, string label)
     {
         if (_selectedEntry is not { } entry) return;
         try
         {
-            action(entry);
+            SetStatus($"正在{label}：{entry.Name}", busy: true);
+            await action(entry);
             SetStatus($"{label}：{entry.Name}");
         }
         catch (Exception ex)
@@ -1218,11 +1547,11 @@ public partial class MainWindow : Window
         }
         else if (modifiers == ModifierKeys.Control && e.Key == Key.Enter && _selectedEntry is not null)
         {
-            RunAction(FileActions.Reveal, "定位"); e.Handled = true;
+            RunAction(FileActions.RevealAsync, "定位"); e.Handled = true;
         }
         else if (modifiers == ModifierKeys.None && e.Key == Key.Enter && _selectedEntry is not null)
         {
-            RunAction(FileActions.Open, "打开"); e.Handled = true;
+            RunAction(FileActions.OpenAsync, "打开"); e.Handled = true;
         }
         else if (modifiers == ModifierKeys.None && e.Key == Key.Space && PreviewVideo.Source is not null)
         {
@@ -1249,6 +1578,7 @@ public partial class MainWindow : Window
             if (!silent) OpenSettings();
             return;
         }
+        if (_switching) { if (!silent) SetStatus("正在换服务器地址，稍等再刷新", busy: true); return; }
         if (_indexCancellation is not null)
         {
             if (!silent) _indexCancellation.Cancel();
@@ -1285,7 +1615,8 @@ public partial class MainWindow : Window
         {
             // 后台校准用快速模式（目录修改时间没变就沿用上次的内容），手动刷新做完整扫描
             var quick = silent && !full;
-            var result = await _index.RebuildAsync(SettingsData.IndexRoots, SettingsData.ExcludedPaths, progress, _indexCancellation.Token, quick: quick);
+            var result = await _index.RebuildAsync(ActiveRoots, ActiveExclusions, progress, _indexCancellation.Token, quick: quick);
+            Diagnostics.Note($"{(quick ? "快速校准" : "完整扫描")}：{result.EntryCount} 项，{result.Elapsed.TotalSeconds:F1} 秒，{result.Errors.Count} 处访问不了");
             UpdateIndexSummary(result.EntryCount);
             await RefreshResultsAsync(preserve: true);
             if (_spotlight is not null) await _spotlight.RefreshAsync();
@@ -1337,13 +1668,15 @@ public partial class MainWindow : Window
 
     private async Task RefreshRootStateAsync()
     {
-        var roots = SettingsData.IndexRoots.ToArray();
+        var roots = ActiveRoots.ToArray();
         if (roots.Length == 0) { _offlineRoots = 0; UpdateIndexSummary(_index.Count); return; }
         var previousOffline = _offlineRoots;
         _offlineRoots = await Task.Run(() =>
         {
             _index.UpdateRootAvailability(roots);
-            return roots.Count(root => { try { return !Directory.Exists(root); } catch { return true; } });
+            var offline = roots.Where(root => { try { return !Directory.Exists(root); } catch { return true; } }).ToList();
+            foreach (var root in offline) ShareGuard.Warm(root); // 交给守卫盯着，一恢复就自动重连，不用等 2 小时后的校准
+            return offline.Count;
         });
         UpdateIndexSummary(_index.Count);
         // 共享盘上线/掉线：之前因为连不上而没出图的文件重新给机会
@@ -1354,8 +1687,8 @@ public partial class MainWindow : Window
     private void StartRealtimeMonitoring()
     {
         _reconcileTimer.Stop();
-        var roots = SettingsData.IndexRoots.ToArray();
-        var exclusions = SettingsData.ExcludedPaths.ToArray();
+        var roots = ActiveRoots.ToArray();
+        var exclusions = ActiveExclusions.ToArray();
         // 在共享盘上建 FileSystemWatcher 也可能阻塞，同样放后台。
         _ = Task.Run(() => _monitor.Start(roots, exclusions));
         _reconcileTimer.Start();
@@ -1461,15 +1794,18 @@ public partial class MainWindow : Window
         {
             // 后台校准不是用户发起的：打开设置时直接取消，下个周期再校准。
             _indexCancellation.Cancel();
-            while (_indexCancellation is not null) await Task.Delay(50);
+            // 最多等 5 秒：扫描卡在断开的共享盘上时停不下来，不能让设置按钮一直没反应
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (_indexCancellation is not null && DateTime.UtcNow < deadline) await Task.Delay(50);
         }
         if (_indexCancellation is not null)
         {
-            ModernDialog.Show(DialogOwner, "请先停止当前的索引扫描，再修改目录设置。", "正在扫描", MessageBoxImage.Information);
+            ModernDialog.Show(DialogOwner, _silentRebuild ? "后台校准卡在没有反应的共享盘上，还停不下来，过一会儿再打开设置。" : "请先停止当前的索引扫描，再修改目录设置。", "正在扫描", MessageBoxImage.Information);
             return;
         }
 
-        var oldRoots = SettingsData.IndexRoots.ToArray();
+        var oldRoots = ActiveRoots.ToArray();
+        var typedRoots = SettingsData.IndexRoots.ToArray();
         var oldExclusions = SettingsData.ExcludedPaths.ToArray();
         var window = new SettingsWindow(owner ?? DialogOwner, SettingsData, _thumbnailService, PreviewableCount);
         window.SelectPage(page);
@@ -1479,26 +1815,112 @@ public partial class MainWindow : Window
             return;
         }
 
+        var previous = SettingsData;
+        _pairChecked.Clear();
         SettingsData = window.SavedSettings;
+        // 设置窗口开着的时候可能自动换过地址：以最新的为准
+        SettingsData.ActiveAddresses = previous.ActiveAddresses;
+        SettingsData.ConfirmedServers = previous.ConfirmedServers;
+        SettingsData.AddressIdentities = previous.AddressIdentities;
+        SettingsData.DifferentServers = previous.DifferentServers;
+        foreach (var (a, b, same) in window.AddressDecisions)
+        {
+            if (RootAddresses.PairKey(a, b) is not { } key) continue;
+            if (same) { await ConfirmSameAsync(a, b, key); continue; }
+            SettingsData.ConfirmedServers.Remove(key);
+            if (!SettingsData.DifferentServers.Contains(key)) SettingsData.DifferentServers.Add(key);
+        }
+        // 删掉了其中一个地址：写在它下面的排除规则换到留下的那个，不能跟着失效
+        // （先把“换了地址”的有没有同源弄清楚，下面几步都按这个结论来）
+        RefreshGroups();
+        await SettleReplacedAsync(oldRoots);
+        var typedBefore = PathRules.NormalizeDistinct(typedRoots);
+        SettingsData.ExcludedPaths = RootAddresses.Rebase(SettingsData.ExcludedPaths, typedBefore, TypedRoots, SettingsData.ConfirmedServers, SettingsData.DifferentServers, keepUnsure: true);
+        SettingsData.RecentFiles = RootAddresses.Rebase(SettingsData.RecentFiles, typedBefore, TypedRoots, SettingsData.ConfirmedServers, SettingsData.DifferentServers, keepUnsure: false);
+        if (TeamCacheModes.Normalize(SettingsData.TeamCacheMode) == TeamCacheModes.Auto && SettingsData.TeamCacheFolder.Length > 0) SettingsData.TeamCacheFolder = previous.TeamCacheFolder;
+        RefreshGroups();
+        // 同一台 NAS 换个 IP：核对过内容一样，就只改路径，不重新扫描
+        var onlyMoved = await MoveRootsAsync(oldRoots);
+        var addressChanged = await ChooseAddressesAsync();
+        // 核对完再判断：只是给同一个目录多加、删掉一个地址，不用重新扫描
+        var rootsChanged = !RootAddresses.SameDirectories(oldRoots, ActiveGroups);
+        if (window.AddressDecisions.Count > 0) _thumbnailService.ResetFailures(); // 缩略图的身份可能变了：重新看一遍
         try { SettingsStore.Save(SettingsData); } catch { }
         ThemeManager.Apply(SettingsData.Theme);
         _thumbnailService.CacheLimitMegabytes = SettingsData.ThumbnailCacheLimitMb;
         RegisterGlobalHotkey(showFailure: true);
         ApplyDoubleCtrl(showFailure: true);
         // 自动模式下索引目录变了：重新找全组缓存（新的目录可能在别的共享盘上）
-        ApplyCacheLocations(rediscoverTeam: !oldRoots.SequenceEqual(SettingsData.IndexRoots, StringComparer.OrdinalIgnoreCase));
+        ApplyCacheLocations(rediscoverTeam: !oldRoots.SequenceEqual(ActiveRoots, StringComparer.OrdinalIgnoreCase));
         UpdateHotkeyHint();
-        var removed = await _index.ApplyExclusionsAsync(SettingsData.ExcludedPaths);
+        var removed = await _index.ApplyExclusionsAsync(ActiveExclusions);
         UpdateIndexSummary(_index.Count);
         await RefreshResultsAsync();
 
-        var rootsChanged = !oldRoots.SequenceEqual(SettingsData.IndexRoots, StringComparer.OrdinalIgnoreCase);
         var exclusionsChanged = !oldExclusions.SequenceEqual(SettingsData.ExcludedPaths, StringComparer.OrdinalIgnoreCase);
         SetStatus(removed > 0 ? $"排除规则已生效，从索引清除 {removed:N0} 项" : "设置已保存");
         ShowToast("设置已保存");
-        if (rootsChanged || exclusionsChanged) await RebuildIndexAsync();
+        if (onlyMoved)
+        {
+            ShowToast("换了服务器地址，内容一样，不用重新扫描");
+            await RebuildIndexAsync(silent: true, full: SettingsData.FullScanOwed); // 后台快速核对一遍，期间照常能搜
+        }
+        else if (rootsChanged || exclusionsChanged) await RebuildIndexAsync();
+        else if (addressChanged) await ContinueAfterAsync(true);
         else StartThumbnailPrefetch();
         if (_spotlight is not null) await _spotlight.RefreshAsync();
+    }
+
+    /// <summary>
+    /// 把目录里的 A 换成了只差服务器地址的 B：先弄清楚是不是同一份。
+    /// 以前有结论的直接用；共享探针能证明的自动确认；抽查明显不同的记为不同；其余问用户，抽查一样也不能代替用户确认。
+    /// </summary>
+    private async Task SettleReplacedAsync(IReadOnlyList<string> oldRoots)
+    {
+        foreach (var (from, to) in UncPaths.FindMovedRoots(PathRules.NormalizeDistinct(oldRoots), ActiveRoots))
+        {
+            if (RootAddresses.PairKey(from, to) is not { } key || SettingsData.ConfirmedServers.Contains(key) || SettingsData.DifferentServers.Contains(key)) continue;
+            SetStatus("正在核对新地址是不是同一份内容…", busy: true);
+            var evidence = await CheckPairAsync(from, to);
+            if (evidence == Evidence.Unsure)
+            {
+                var answer = MessageBox.Show($"{from}\n{to}\n\n这两个地址打开是同一个文件夹吗？\n\n是：沿用现在的索引和缩略图，不重新扫描。\n否：当成新目录，重新扫描。\n取消：先不下结论，重新扫描。",
+                    "换了服务器地址", MessageBoxButton.YesNoCancel, MessageBoxImage.Question, MessageBoxResult.Cancel);
+                evidence = answer == MessageBoxResult.Yes ? Evidence.Same : answer == MessageBoxResult.No ? Evidence.Different : Evidence.Unsure;
+            }
+            if (evidence == Evidence.Same) await ConfirmSameAsync(from, to, key);
+            else if (evidence == Evidence.Different) SettingsData.DifferentServers.Add(key);
+        }
+    }
+
+    /// <summary>
+    /// 索引目录只是换了服务器地址（同一台 NAS 的另一个 IP）时，把索引、排除、最近使用、收集栏里的路径一起改过去。
+    /// 返回 true = 目录的变化全都是换地址，而且都核对过，不需要重新扫描。
+    /// </summary>
+    private async Task<bool> MoveRootsAsync(IReadOnlyList<string> oldRoots)
+    {
+        var roots = ActiveRoots;
+        var before = PathRules.NormalizeDistinct(oldRoots);
+        var pairs = UncPaths.FindMovedRoots(before, roots);
+        if (pairs.Count == 0) return false;
+        _monitor.Stop(); // 旧地址的监听先停，免得又把旧路径加回来；随后的核对或扫描完成后按新地址重新开始
+        var moved = 0;
+        foreach (var (from, to) in pairs)
+        {
+            // 只认确认过的结论。说过“不是同一个”的、没弄清楚的，都不搬旧索引和旧缩略图，按新目录完整扫描
+            if (RootAddresses.PairKey(from, to) is not { } key || !SettingsData.ConfirmedServers.Contains(key) || SettingsData.DifferentServers.Contains(key)) continue;
+            if (await _index.MoveRootAsync(from, to, ActiveExclusions) == 0) continue;
+            moved++;
+            string Change(string path) => UncPaths.Rewrite(path, from, to) ?? path;
+            SettingsData.ExcludedPaths = PathRules.NormalizeDistinct(SettingsData.ExcludedPaths.Select(Change)).ToList();
+            SettingsData.RecentFiles = SettingsData.RecentFiles.Select(Change).ToList();
+            _spotlight?.MoveTray(Change);
+            Diagnostics.Note($"换地址不重扫：{from} → {to}");
+        }
+        if (moved > 0) RefreshGroups();
+        // 除了换地址还增减了别的目录，或者有的没核对上：照常完整扫描
+        return moved == pairs.Count && before.Count == roots.Count
+            && before.Count(x => !roots.Contains(x, StringComparer.OrdinalIgnoreCase)) == pairs.Count;
     }
 
     private void RegisterGlobalHotkey(bool showFailure)
@@ -1527,9 +1949,17 @@ public partial class MainWindow : Window
         menu.Items.Add("打开工作台", null, (_, _) => Dispatcher.Invoke(() => Spotlight.Summon(workbench: true)));
         menu.Items.Add("刷新索引", null, (_, _) => Dispatcher.InvokeAsync(async () => await RebuildIndexAsync()));
         menu.Items.Add("使用教学", null, (_, _) => Dispatcher.Invoke(ShowTutorial));
+        menu.Items.Add("复制诊断信息", null, (_, _) => Dispatcher.InvokeAsync(CopyDiagnosticsFromTrayAsync));
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("退出", null, (_, _) => Dispatcher.Invoke(ExitApplication));
         _trayIcon = new Forms.NotifyIcon { Icon = icon, Text = "共享速搜", Visible = true, ContextMenuStrip = menu };
+        _trayIcon.BalloonTipClosed += (_, _) => _balloonOpensSettings = false;
+        _trayIcon.BalloonTipClicked += (_, _) => Dispatcher.InvokeAsync(() =>
+        {
+            if (!_balloonOpensSettings) return;
+            _balloonOpensSettings = false;
+            OpenSettings();
+        });
         _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(() => Spotlight.Summon(workbench: true));
     }
 
@@ -1648,6 +2078,14 @@ public partial class MainWindow : Window
         }
         SettingsData.IndexRoots = PathRules.NormalizeDistinct(roots).ToList();
         SettingsData.ExcludedPaths = PathRules.NormalizeDistinct(exclusions).ToList();
+        if (InstallPreset.Find() is { AddressesAreSame: true })
+        {
+            var same = TypedRoots;
+            foreach (var a in same)
+                foreach (var b in same)
+                    if (same.ToList().IndexOf(a) < same.ToList().IndexOf(b) && RootAddresses.PairKey(a, b) is { } key && !SettingsData.DifferentServers.Contains(key)) await ConfirmSameAsync(a, b, key);
+        }
+        RefreshGroups();
         SettingsData.ClipboardPrefill = clipboardPrefill;
         SettingsData.LaunchMode = spotlightLaunch ? "Spotlight" : "Window";
         SettingsData.AutoStart = autoStart && StartupManager.SetEnabled(true);
@@ -1664,8 +2102,14 @@ public partial class MainWindow : Window
         if (_thumbnailService.MoveLocalCache(SettingsData.ThumbnailCacheFolder)) StartThumbnailPrefetch();
         // 先把全组缓存找好（共享索引要用），再开始第一次索引
         // 不在这里等：共享盘慢的时候找缓存可能要几十秒；第一次索引开始前最多等 15 秒
-        _teamConfigTask = ConfigureTeamCacheAsync(rediscover: choices.TeamCacheMode == TeamCacheModes.Auto && choices.TeamCacheFolder.Length == 0);
-        await _index.ApplyExclusionsAsync(SettingsData.ExcludedPaths);
+        var rediscover = choices.TeamCacheMode == TeamCacheModes.Auto && choices.TeamCacheFolder.Length == 0;
+        _teamConfigTask = ChooseThenConfigureAsync();
+        async Task ChooseThenConfigureAsync()
+        {
+            await ChooseAddressesAsync(); // 填了几个地址：先挑能用的，再去那里找缓存
+            await ConfigureTeamCacheAsync(rediscover);
+        }
+        await _index.ApplyExclusionsAsync(ActiveExclusions);
         UpdateIndexSummary(_index.Count);
         _ = RebuildWhenIdleAsync();
     }
@@ -1712,7 +2156,7 @@ public partial class MainWindow : Window
     {
         var list = new List<FileEntry>();
         foreach (var path in SettingsData.RecentFiles)
-            if (_index.TryGet(path, out var entry) && entry is not null) list.Add(entry);
+            if (_index.TryGet(RootAddresses.ToActive(path, _groups), out var entry) && entry is not null) list.Add(entry);
         return list;
     }
 

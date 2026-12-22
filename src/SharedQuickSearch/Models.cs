@@ -20,6 +20,21 @@ public sealed partial class FileEntry : INotifyPropertyChanged
     public double DurationSeconds { get; set; }
     public string RootPath { get; set; } = "";
     public bool IsOffline { get; set; }
+    /// <summary>
+    /// 只对文件夹有意义：上一次完整列出它的内容时，它的修改时间。快速校准拿它和现在的修改时间比，一样才沿用。
+    /// 不能用 LastWriteUtc 比：实时事件会先把 LastWriteUtc 更新掉，这时里面丢了的事件就永远补不回来。
+    /// 默认值 = 不确定，下次校准重新列一遍。
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public DateTime ListedUtc { get; set; }
+
+    /// <summary>文件夹记录换一个新对象（旧对象可能还在上一份快照里用着，不能原地改）。</summary>
+    public FileEntry WithListing(DateTime listedUtc, DateTime lastWriteUtc) => new()
+    {
+        Name = Name, FullPath = FullPath, ParentPath = ParentPath, Extension = Extension, IsDirectory = IsDirectory, Size = Size,
+        LastWriteUtc = lastWriteUtc, CreatedUtc = CreatedUtc, Width = Width, Height = Height, DurationSeconds = DurationSeconds,
+        RootPath = RootPath, IsOffline = IsOffline, ListedUtc = listedUtc
+    };
 
     // 以下均为界面派生属性：[JsonIgnore] 保证不写进索引文件。
     [JsonIgnore] public string TypeLabel => IsDirectory ? "文件夹" : FileTypes.GetTypeLabel(Extension);
