@@ -44,6 +44,11 @@ public sealed class AppSettings
     public bool DoubleCtrlSummon { get; set; }
     /// <summary>还欠一次完整扫描（用了同事的共享索引、或者迁移了旧索引）。完整扫描没出错地做完才清掉，中途退出下次启动接着做。</summary>
     public bool FullScanOwed { get; set; }
+    /// <summary>
+    /// 完整扫过一遍、没有中断的索引目录。不在这里面的都要自动补扫。
+    /// 不能用“索引不是空的”来判断：扫描没做完时，实时监听也会零星收进来一些文件。null = 从旧版本升级，还没判断过。
+    /// </summary>
+    public List<string>? ScannedRoots { get; set; }
     /// <summary>把自己扫好的索引放进全组缓存给同事用。权限比别人大的电脑（老板、管理员）关掉。</summary>
     public bool PublishSharedIndex { get; set; } = true;
     /// <summary>同一个目录填了几个地址时，现在在用哪个。</summary>
@@ -86,6 +91,7 @@ public sealed class AppSettings
         TeamCacheFolder = TeamCacheFolder,
         DoubleCtrlSummon = DoubleCtrlSummon,
         FullScanOwed = FullScanOwed,
+        ScannedRoots = ScannedRoots?.ToList(),
         PublishSharedIndex = PublishSharedIndex,
         ActiveAddresses = ActiveAddresses?.ToList() ?? new(),
         ConfirmedServers = ConfirmedServers?.ToList() ?? new(),

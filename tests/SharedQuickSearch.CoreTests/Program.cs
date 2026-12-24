@@ -477,6 +477,42 @@ try
     Check("启动确认：令牌、版本、进程均匹配", UpdateHealth.Matches(receipt, token, "1.10.0", 123));
     Check("启动确认：拒绝其它进程或版本", !UpdateHealth.Matches(receipt, token, "1.10.0", 456) && !UpdateHealth.Matches(receipt, token, "1.11.0", 123));
     Check("启动确认：拒绝更新目录以外的路径", !UpdateHealth.IsValidLocation(Path.Combine(transactionRoot, "..", $"health-{token}.json"), token, transactionRoot));
+    File.WriteAllText(receipt + ".new", "half");
+    UpdateHealth.Remove(receipt);
+    UpdateHealth.Remove(receipt);
+    Check("启动确认：回执用完删干净，重复删不报错", !Directory.EnumerateFiles(transactionRoot, "health-*").Any());
+    var oldReceipt = Path.Combine(transactionRoot, "health-old.json");
+    var freshReceipt = Path.Combine(transactionRoot, "health-fresh.json");
+    File.WriteAllText(oldReceipt, "{}"); File.WriteAllText(freshReceipt, "{}");
+    File.SetLastWriteTimeUtc(oldReceipt, DateTime.UtcNow.AddDays(-2));
+    UpdateHealth.RemoveStale(transactionRoot, TimeSpan.FromDays(1));
+    Check("启动确认：只清以前遗留的回执，正在用的不动", !File.Exists(oldReceipt) && File.Exists(freshReceipt));
+
+    var runtimes = Path.Combine(transactionRoot, ".net");
+    string Dll(string name, string file = "vcruntime140_cor3.dll")
+    {
+        var path = Path.Combine(runtimes, name, "abc=", file);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, "dll");
+        return path;
+    }
+    var updaterDll = Dll("共享速搜-1.13.8");
+    var runningSetup = Dll("共享速搜-1.13.8-安装");
+    var oldUpdater = Dll("共享速搜-1.13.5");
+    var oldSetup = Dll("共享速搜-1.13.5-安装 (1)");
+    var newer = Dll("共享速搜-1.14.0");
+    var main = Dll("共享速搜");
+    var uninstaller = Dll("共享速搜-卸载");
+    var lockedLazy = Dll("共享速搜-1.13.4");
+    var locked = Dll("共享速搜-1.13.4", "wpfgfx_cor3.dll");
+    var busy = new[] { "共享速搜-1.13.8", "共享速搜-1.13.8-安装" };
+    using (new FileStream(locked, FileMode.Open, FileAccess.Read, FileShare.Read))
+        Check("清运行库：只删旧版本用不着的", ExtractedRuntime.Clean(runtimes, "1.13.8", busy.Contains) == 2 && !File.Exists(oldUpdater) && !File.Exists(oldSetup), "");
+    Check("清运行库：程序还在运行，没被占用的文件也不删", File.Exists(updaterDll) && File.Exists(runningSetup));
+    Check("清运行库：有一个文件被占用，整个文件夹都不动", File.Exists(lockedLazy) && File.Exists(locked));
+    Check("清运行库：更新的版本、主程序、卸载程序不碰", File.Exists(newer) && File.Exists(main) && File.Exists(uninstaller));
+    Check("清运行库：退出以后再清就能清掉", ExtractedRuntime.Clean(runtimes, "1.13.8", _ => false) == 3 && !File.Exists(updaterDll) && !File.Exists(locked));
+    Check("清运行库：自己的进程算在运行", ExtractedRuntime.IsRunning(Path.GetFileNameWithoutExtension(Environment.ProcessPath)!) && !ExtractedRuntime.IsRunning("共享速搜-0.0.1"));
 }
 finally { Directory.Delete(transactionRoot, recursive: true); }
 

@@ -269,6 +269,8 @@ public partial class SpotlightWindow : Window
         {
             NoResultsTitle.Text = $"没有找到“{SearchBox.Text.Trim()}”";
             NoResultsHint.Text = query.HasFilters ? "试试去掉一个条件，或换个分类" : "试试只输入 SKU 主体，或用拼音首字母，比如 bdt = 白底图";
+            if (_host.ScanIncomplete)
+                NoResultsHint.Text = _host.IsIndexing ? "共享盘还在扫描，扫完才能搜全，完成后这里会自动刷新" : "共享盘还没扫完，点右上角的刷新按钮接着扫";
         }
 
         // 分类计数 + 识别出的条件

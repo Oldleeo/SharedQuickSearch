@@ -98,7 +98,7 @@ public partial class MainWindow : Window
             UpdateIndexSummary(_index.Count);
             await RefreshResultsAsync(preserve: true);
             if (_spotlight is not null) await _spotlight.RefreshAsync();
-            SetStatus($"实时同步：{count:N0} 项有变化");
+            if (Unscanned.Count == 0 && !IsIndexing) SetStatus($"实时同步：{count:N0} 项有变化"); // 没扫完时不能显示得像一切正常
         });
 
         _searchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
@@ -132,6 +132,9 @@ public partial class MainWindow : Window
             _quickReconcileTimer.Interval = wait;
             _quickReconcileTimer.Start();
         });
+        _resumeTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(2) };
+        _resumeTimer.Tick += (_, _) => _ = ResumeScanAsync();
+        _resumeTimer.Start();
         ShareGuard.WentDown += OnShareDown;
         ShareGuard.Recovered += OnShareRecovered;
         _recentSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
@@ -225,10 +228,19 @@ public partial class MainWindow : Window
         // 1.10 以前的旧索引迁移时去掉了一些条目：马上在后台完整扫一遍补回来，不等 2 小时后的定时校准
         if (_index.NeedsFullScan && count > 0) MarkFullScanOwed();
         if (addressChanged && count > 0) _ = ContinueAfterAsync(true);
+        // 从旧版本升级：按索引里的内容判断哪些目录以前扫完整过
+        if (SettingsData.ScannedRoots is null)
+        {
+            var typed = TypedRoots;
+            SettingsData.ScannedRoots = await Task.Run(() => typed.Where(_index.LooksScanned).ToList());
+            SaveSettingsSoon();
+        }
+        UpdateIndexSummary(_index.Count); // 现在才知道有没有扫完：摘要重新算一遍
         // 还欠一次完整扫描（上次用了共享索引或迁移了旧索引，扫到一半被关掉 / 被更新重启）：接着做
         if (SettingsData.FullScanOwed && count > 0 && SettingsData.IndexRoots.Count > 0) _ = RebuildIndexAsync(silent: true, full: true);
         // 设置好了但还没有索引（上次没扫完、或者刚从旧版本升级上来换了索引文件）：先拿同事的，没有再自己扫
-        if (count == 0 && SettingsData.IndexRoots.Count > 0 && SettingsData.OnboardingDone) _ = StartFirstIndexAsync();
+        // 只看“是不是空的”不够：没扫完时实时监听也会收进来几个文件
+        if ((count == 0 || Unscanned.Count > 0) && SettingsData.IndexRoots.Count > 0 && SettingsData.OnboardingDone) _ = StartFirstIndexAsync();
     }
 
     // ================= 全组缓存：自动找、共享索引 =================
@@ -287,14 +299,67 @@ public partial class MainWindow : Window
         while (_indexCancellation is not null) await Task.Delay(200);
         // 全组缓存可能还在找（引导刚保存、共享盘慢）：最多等 15 秒，等不到就自己扫
         if (_teamConfigTask is { } configuring) await Task.WhenAny(configuring, Task.Delay(TimeSpan.FromSeconds(15)));
-        if (_index.Count == 0 && await TryImportSharedIndexAsync())
+        // 一个目录都没扫完整过：有同事的就先用同事的
+        if ((_index.Count == 0 || Unscanned.Count == ActiveRoots.Count) && await TryImportSharedIndexAsync())
         {
             // 已经能搜了；后台再完整扫一遍，把共享索引之后原地改过的文件、自己没权限的文件夹都对一遍
             MarkFullScanOwed();
             await RebuildIndexAsync(silent: true, full: true);
             return;
         }
-        await RebuildIndexAsync();
+        while (_indexCancellation is not null) await Task.Delay(200); // 等的时候别处可能已经开始扫了：不能把它停掉
+        if (_index.Count == 0 || Unscanned.Count > 0) await RebuildIndexAsync(silent: _index.Count > 0);
+    }
+
+    // ================= 没扫完的自动补扫 =================
+
+    private readonly DispatcherTimer _resumeTimer;
+    private DateTime _nextResume = DateTime.MinValue;
+    private int _resumeFailures;
+    private DateTime _scanStartedUtc;
+    private bool _stoppedByUser;
+
+    /// <summary>还没完整扫过的目录（扫描中断、当时连不上、刚加的）。</summary>
+    private IReadOnlyList<string> Unscanned => RootAddresses.Unscanned(ActiveGroups, SettingsData.ScannedRoots ?? new());
+
+    /// <summary>有目录没扫完就接着扫，直到扫完为止。用户自己点了停止的，这次运行不再自动开始。</summary>
+    private async Task ResumeScanAsync()
+    {
+        if (!IndexLoaded || SettingsData.ScannedRoots is null || !SettingsData.OnboardingDone || _stoppedByUser || _switching || IsIndexing || DateTime.UtcNow < _nextResume) return;
+        var waiting = Unscanned;
+        if (waiting.Count == 0) return;
+        // 都还连不上：不用白跑一趟，恢复时会马上再来
+        var reachable = false;
+        foreach (var root in waiting) reachable |= await ShareGuard.EnsureReachableAsync(root);
+        if (!reachable || IsIndexing) return;
+        await RebuildIndexAsync(silent: true);
+    }
+
+    private void RecordScan(IndexBuildResult result)
+    {
+        var scanned = SettingsData.ScannedRoots ??= new();
+        foreach (var group in ActiveGroups)
+            if (!result.IncompleteRoots.Contains(group.Active, StringComparer.OrdinalIgnoreCase))
+                foreach (var root in group.All)
+                    if (!scanned.Contains(root, StringComparer.OrdinalIgnoreCase)) scanned.Add(root);
+        // 一直不成功就慢慢拉长间隔：2、4、8、16、30 分钟
+        _resumeFailures = Unscanned.Count == 0 ? 0 : _resumeFailures + 1;
+        _nextResume = _resumeFailures == 0 ? DateTime.MinValue : DateTime.UtcNow.AddMinutes(Math.Min(30, Math.Pow(2, _resumeFailures)) - 0.5);
+        SaveSettingsSoon();
+    }
+
+    /// <summary>停掉正在跑的扫描，按最新设置重新开始一遍。</summary>
+    private async Task RestartIndexAsync()
+    {
+        _stoppedByUser = false;
+        var deadline = DateTime.UtcNow.AddSeconds(60);
+        while (_indexCancellation is not null && DateTime.UtcNow < deadline)
+        {
+            _indexCancellation.Cancel();
+            await Task.Delay(100);
+        }
+        // 上一次卡在断开的共享盘上停不下来：没扫过的目录会自动补扫
+        if (_indexCancellation is null) await RebuildIndexAsync();
     }
 
     private (IReadOnlyList<RootMapping> Roots, List<string> Exclusions)? SharedIndexScope(string cacheFolder)
@@ -323,7 +388,7 @@ public partial class MainWindow : Window
             var filter = Task.Run(() => TeamIndexShare.FilterVisible(shared.Entries, roots, path => { try { return Directory.Exists(path); } catch { return false; } }));
             if (await Task.WhenAny(filter, Task.Delay(TimeSpan.FromSeconds(60))) != filter) return false; // 共享盘太慢：自己扫
             var (visible, _) = await filter;
-            var count = await _index.ImportAsync(visible, ActiveExclusions);
+            var count = await _index.ImportAsync(visible, ActiveExclusions, replace: Unscanned.Count == ActiveRoots.Count);
             if (count == 0) return false;
             UpdateIndexSummary(_index.Count);
             await RefreshResultsAsync();
@@ -648,6 +713,7 @@ public partial class MainWindow : Window
         await RefreshRootStateAsync(); // 先去掉“离线”标记，缩略图才会重新去读共享盘
         _spotlight?.RetryThumbnails();
         StartRealtimeMonitoring(); // 断线后旧的监听已经失效
+        if (Unscanned.Count > 0) { _nextResume = DateTime.MinValue; await ResumeScanAsync(); return; }
         StartThumbnailPrefetch();
         // 断开期间的变化监听不到：过一会儿快速校准一次
         // 网络反复断断续续时最多 5 分钟一次，不给刚恢复的 NAS 添负担
@@ -712,6 +778,7 @@ public partial class MainWindow : Window
         StopVideo();
         _hangWatch?.Dispose();
         _addressTimer.Stop();
+        _resumeTimer.Stop();
         ShareGuard.WentDown -= OnShareDown;
         ShareGuard.Recovered -= OnShareRecovered;
         _globalHotkey.Dispose();
@@ -741,19 +808,21 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// 什么时候可以重启换版本：搜索条收起、收集栏是空的、没在拖文件、没有设置之类的窗口开着、没在完整扫描。
-    /// 用户离开电脑超过 10 分钟时，只要没在拖文件、没有对话框，就直接更新。
+    /// 用户离开电脑超过 10 分钟时，只要没在拖文件、没有对话框、没在做不能白费的扫描，就直接更新。
     /// 收集栏会存到本机、重启后恢复；但里面有东西时说明用户可能正挑到一半，要他离开 2 分钟以上才更新。
     /// </summary>
     private bool CanApplyUpdateNow()
     {
-        if (_spotlight is { IsDraggingOut: true }) return false;
-        if (_spotlight is { HasCollected: true } && IdleTime() < TimeSpan.FromMinutes(2)) return false;
         var otherWindows = Application.Current.Windows.OfType<Window>()
             .Any(x => x.IsVisible && !ReferenceEquals(x, this) && !ReferenceEquals(x, _spotlight));
-        if (otherWindows) return false;
-        if (IdleTime() >= TimeSpan.FromMinutes(10)) return true;
-        // 后台的完整扫描（核对共享索引）不打断：重启后虽然会接着做，但要从头扫
-        return !IsVisible && _spotlight is not { IsVisible: true } && (!IsIndexing || (_silentRebuild && !_silentFullRebuild));
+        return UpdateTiming.CanApply(new UpdateMoment(
+            DraggingOut: _spotlight is { IsDraggingOut: true },
+            HasCollected: _spotlight is { HasCollected: true },
+            OtherWindows: otherWindows,
+            AppVisible: IsVisible || _spotlight is { IsVisible: true },
+            ImportantScan: IsIndexing && (!_silentRebuild || _silentFullRebuild || Unscanned.Count > 0),
+            ScanRunning: DateTime.UtcNow - _scanStartedUtc,
+            Idle: IdleTime()));
     }
 
     private void ApplyUpdate(UpdateManifest manifest, string path)
@@ -999,7 +1068,7 @@ public partial class MainWindow : Window
     private async void EmptyAction_Click(object sender, RoutedEventArgs e)
     {
         if (_emptyAction == EmptyAction.Settings) OpenSettings();
-        else if (_emptyAction == EmptyAction.Rebuild) await RebuildIndexAsync();
+        else if (_emptyAction == EmptyAction.Rebuild) await RefreshOrStopAsync();
     }
 
     private async void Category_Checked(object sender, RoutedEventArgs e)
@@ -1531,7 +1600,7 @@ public partial class MainWindow : Window
         }
         else if (modifiers == ModifierKeys.None && e.Key == Key.F5)
         {
-            _ = RebuildIndexAsync(); e.Handled = true;
+            _ = RefreshOrStopAsync(); e.Handled = true;
         }
         else if (typing)
         {
@@ -1567,7 +1636,7 @@ public partial class MainWindow : Window
 
     // ================= 索引 =================
 
-    private async void RebuildButton_Click(object sender, RoutedEventArgs e) => await RebuildIndexAsync();
+    private async void RebuildButton_Click(object sender, RoutedEventArgs e) => await RefreshOrStopAsync();
 
     /// <param name="silent">后台进行，不弹进度。</param>
     /// <param name="full">后台也做完整扫描（不沿用“目录没变”的内容）。用同事的共享索引起步后要这样核对一次。</param>
@@ -1579,15 +1648,13 @@ public partial class MainWindow : Window
             return;
         }
         if (_switching) { if (!silent) SetStatus("正在换服务器地址，稍等再刷新", busy: true); return; }
-        if (_indexCancellation is not null)
-        {
-            if (!silent) _indexCancellation.Cancel();
-            return;
-        }
+        if (_indexCancellation is not null) return;
 
+        var continuing = silent && Unscanned.Count > 0;
         _indexCancellation = new CancellationTokenSource();
         _silentRebuild = silent;
         _silentFullRebuild = silent && full;
+        _scanStartedUtc = DateTime.UtcNow;
         if (!silent)
         {
             RebuildText.Text = "停止";
@@ -1598,10 +1665,11 @@ public partial class MainWindow : Window
             IndexEtaText.Text = "正在估算…";
             UpdateEmptyState(_results.Count, SearchBox.Text);
         }
-        SetStatus(silent ? "后台校准索引中…" : "正在扫描共享目录…", busy: true);
+        SetStatus(continuing ? "正在扫描，扫完才能搜全…" : silent ? "后台校准索引中…" : "正在扫描共享目录…", busy: true);
 
         var progress = new Progress<IndexProgress>(value =>
         {
+            if (continuing) SetStatus($"正在扫描，已扫描 {value.ScannedCount:N0} 项", busy: true);
             if (silent) return;
             IndexProgressBar.IsIndeterminate = value.Percent is null;
             if (value.Percent is not null) IndexProgressBar.Value = value.Percent.Value;
@@ -1617,6 +1685,7 @@ public partial class MainWindow : Window
             var quick = silent && !full;
             var result = await _index.RebuildAsync(ActiveRoots, ActiveExclusions, progress, _indexCancellation.Token, quick: quick);
             Diagnostics.Note($"{(quick ? "快速校准" : "完整扫描")}：{result.EntryCount} 项，{result.Elapsed.TotalSeconds:F1} 秒，{result.Errors.Count} 处访问不了");
+            RecordScan(result);
             UpdateIndexSummary(result.EntryCount);
             await RefreshResultsAsync(preserve: true);
             if (_spotlight is not null) await _spotlight.RefreshAsync();
@@ -1643,10 +1712,11 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
-            SetStatus("扫描已停止，继续使用上一次的完整索引", warning: true);
+            SetStatus(Unscanned.Count > 0 ? "扫描停止了，共享盘还没扫完，点右上角刷新接着扫" : "扫描已停止，继续使用上一次的完整索引", warning: true);
         }
         catch (Exception ex)
         {
+            Diagnostics.Note("扫描失败：" + ex.GetType().Name);
             SetStatus("索引失败：" + ex.Message, warning: true);
             if (!silent) ModernDialog.Show(DialogOwner, ex.Message, "索引失败", MessageBoxImage.Error);
         }
@@ -1696,9 +1766,7 @@ public partial class MainWindow : Window
 
     private void UpdateIndexSummary(int count)
     {
-        IndexSummary = count == 0
-            ? "尚未建立索引"
-            : $"{count:N0} 个文件" + (_offlineRoots > 0 ? $" · {_offlineRoots} 个目录离线" : " · 实时同步");
+        IndexSummary = SharedQuickSearch.IndexSummaryText.For(count, ScanIncomplete, _offlineRoots);
         IndexSummaryText.Text = IndexSummary;
         StatusChanged?.Invoke();
     }
@@ -1823,6 +1891,9 @@ public partial class MainWindow : Window
         SettingsData.ConfirmedServers = previous.ConfirmedServers;
         SettingsData.AddressIdentities = previous.AddressIdentities;
         SettingsData.DifferentServers = previous.DifferentServers;
+        SettingsData.FullScanOwed = previous.FullScanOwed;
+        // 删掉的目录不再算扫过：以后加回来要重新扫。换了地址的在下面 MoveRootsAsync 里再判断，所以先留着
+        SettingsData.ScannedRoots = previous.ScannedRoots;
         foreach (var (a, b, same) in window.AddressDecisions)
         {
             if (RootAddresses.PairKey(a, b) is not { } key) continue;
@@ -1845,6 +1916,7 @@ public partial class MainWindow : Window
         // 核对完再判断：只是给同一个目录多加、删掉一个地址，不用重新扫描
         var rootsChanged = !RootAddresses.SameDirectories(oldRoots, ActiveGroups);
         if (window.AddressDecisions.Count > 0) _thumbnailService.ResetFailures(); // 缩略图的身份可能变了：重新看一遍
+        SettingsData.ScannedRoots?.RemoveAll(x => !TypedRoots.Contains(x, StringComparer.OrdinalIgnoreCase));
         try { SettingsStore.Save(SettingsData); } catch { }
         ThemeManager.Apply(SettingsData.Theme);
         _thumbnailService.CacheLimitMegabytes = SettingsData.ThumbnailCacheLimitMb;
@@ -1865,7 +1937,11 @@ public partial class MainWindow : Window
             ShowToast("换了服务器地址，内容一样，不用重新扫描");
             await RebuildIndexAsync(silent: true, full: SettingsData.FullScanOwed); // 后台快速核对一遍，期间照常能搜
         }
-        else if (rootsChanged || exclusionsChanged) await RebuildIndexAsync();
+        else if (rootsChanged || exclusionsChanged)
+        {
+            if (_index.Count > 0) MarkFullScanOwed(); // 扫到一半退出的话，下次打开接着做
+            await RestartIndexAsync();
+        }
         else if (addressChanged) await ContinueAfterAsync(true);
         else StartThumbnailPrefetch();
         if (_spotlight is not null) await _spotlight.RefreshAsync();
@@ -1918,6 +1994,11 @@ public partial class MainWindow : Window
             Diagnostics.Note($"换地址不重扫：{from} → {to}");
         }
         if (moved > 0) RefreshGroups();
+        // 旧地址扫完整过、内容又搬过来了：新地址也算扫过
+        if (SettingsData.ScannedRoots is { } scanned)
+            foreach (var (from, to) in pairs)
+                if (scanned.Contains(from, StringComparer.OrdinalIgnoreCase) && !scanned.Contains(to, StringComparer.OrdinalIgnoreCase) && _index.HasAnyUnder(new[] { to })
+                    && RootAddresses.PairKey(from, to) is { } pair && SettingsData.ConfirmedServers.Contains(pair)) scanned.Add(to);
         // 除了换地址还增减了别的目录，或者有的没核对上：照常完整扫描
         return moved == pairs.Count && before.Count == roots.Count
             && before.Count(x => !roots.Contains(x, StringComparer.OrdinalIgnoreCase)) == pairs.Count;
@@ -1947,7 +2028,7 @@ public partial class MainWindow : Window
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("搜索", null, (_, _) => Dispatcher.Invoke(() => Spotlight.Summon()));
         menu.Items.Add("打开工作台", null, (_, _) => Dispatcher.Invoke(() => Spotlight.Summon(workbench: true)));
-        menu.Items.Add("刷新索引", null, (_, _) => Dispatcher.InvokeAsync(async () => await RebuildIndexAsync()));
+        menu.Items.Add("刷新索引", null, (_, _) => Dispatcher.InvokeAsync(async () => await RefreshOrStopAsync()));
         menu.Items.Add("使用教学", null, (_, _) => Dispatcher.Invoke(ShowTutorial));
         menu.Items.Add("复制诊断信息", null, (_, _) => Dispatcher.InvokeAsync(CopyDiagnosticsFromTrayAsync));
         menu.Items.Add(new Forms.ToolStripSeparator());
@@ -2015,7 +2096,22 @@ public partial class MainWindow : Window
     public bool IndexLoaded { get; private set; }
 
     /// <summary>刷新索引；正在扫描时再按一次是停止。</summary>
-    public Task RebuildFromUiAsync() => RebuildIndexAsync();
+    public Task RebuildFromUiAsync() => RefreshOrStopAsync();
+
+    /// <summary>刷新按钮：没在扫就扫；自己点的扫描再点一下是停止；后台校准中点了，换成完整扫描。</summary>
+    private async Task RefreshOrStopAsync()
+    {
+        if (_indexCancellation is null) { _stoppedByUser = false; await RebuildIndexAsync(); return; }
+        if (_silentRebuild && Unscanned.Count == 0) { await RestartIndexAsync(); return; }
+        // 还没扫完整过：不小心点到就白扫了，先问一句
+        if (Unscanned.Count > 0 && MessageBox.Show("共享盘还没扫完，现在停止的话很多文件会搜不到。\n\n要停止扫描吗？", "正在扫描共享盘",
+                MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        _stoppedByUser = true;
+        _indexCancellation?.Cancel();
+    }
+
+    /// <summary>共享盘还没完整扫过（搜不到东西时提示用）。</summary>
+    public bool ScanIncomplete => IndexLoaded && SettingsData.ScannedRoots is not null && Unscanned.Count > 0;
 
     public void OpenSettingsFrom(Window owner) => OpenSettings(0, owner);
 
@@ -2077,6 +2173,7 @@ public partial class MainWindow : Window
             while (_indexCancellation is not null && DateTime.UtcNow < deadline) await Task.Delay(50);
         }
         SettingsData.IndexRoots = PathRules.NormalizeDistinct(roots).ToList();
+        (SettingsData.ScannedRoots ??= new()).RemoveAll(x => !TypedRoots.Contains(x, StringComparer.OrdinalIgnoreCase));
         SettingsData.ExcludedPaths = PathRules.NormalizeDistinct(exclusions).ToList();
         if (InstallPreset.Find() is { AddressesAreSame: true })
         {
@@ -2119,7 +2216,7 @@ public partial class MainWindow : Window
     {
         while (_indexCancellation is not null) await Task.Delay(200);
         if (_index.Count == 0) await StartFirstIndexAsync();
-        else await RebuildIndexAsync();
+        else await RestartIndexAsync();
     }
 
     public void ExitApp() => ExitApplication();

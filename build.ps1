@@ -33,6 +33,16 @@ Invoke-Dotnet publish $appProject -c $Configuration -r win-x64 --self-contained 
 [xml]$project = Get-Content -LiteralPath $appProject -Encoding UTF8
 $version = $project.Project.PropertyGroup.Version | Select-Object -First 1
 New-Item -ItemType Directory -Force -Path $installerFolder | Out-Null
+# The bundled runtime follows the SDK used here. ASCII only: this file has no BOM.
+$runtimeConfig = Get-ChildItem -Path (Join-Path $projectRoot "src/SharedQuickSearch/bin/$Configuration") -Recurse -Filter '*.runtimeconfig.json' -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -match 'win-x64' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if ($runtimeConfig) {
+    $bundled = (Get-Content -LiteralPath $runtimeConfig.FullName -Raw -Encoding UTF8 | ConvertFrom-Json).runtimeOptions.includedFrameworks
+    foreach ($framework in $bundled) {
+        Write-Host "Bundled runtime: $($framework.name) $($framework.version)"
+        if ($framework.version -eq '8.0.0') { Write-Warning "$($framework.name) 8.0.0 is the first .NET 8 release. Install the latest .NET 8 SDK before a public release." }
+    }
+}
 $exe = Join-Path $publishFolder '共享速搜.exe'
 Copy-Item -LiteralPath $exe -Destination (Join-Path $installerFolder "共享速搜-$version-安装.exe") -Force
 Copy-Item -LiteralPath $exe -Destination (Join-Path $installerFolder 'SharedQuickSearch-Setup.exe') -Force

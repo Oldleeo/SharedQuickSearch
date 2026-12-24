@@ -147,6 +147,10 @@ public static class RootAddresses
         return result.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
+    /// <summary>还没完整扫过的目录。几个地址是同一份时，任意一个扫过就算。</summary>
+    public static IReadOnlyList<string> Unscanned(IEnumerable<RootGroup> groups, IReadOnlyCollection<string> scanned) =>
+        groups.Where(g => !g.All.Any(x => scanned.Contains(x, StringComparer.OrdinalIgnoreCase))).Select(g => g.Active).ToList();
+
     /// <summary>目录的增减只是同一份内容的地址增减（不需要重新扫描）。</summary>
     public static bool SameDirectories(IReadOnlyList<string> before, IReadOnlyList<RootGroup> after) =>
         before.All(x => after.Any(g => g.All.Contains(x, StringComparer.OrdinalIgnoreCase)))

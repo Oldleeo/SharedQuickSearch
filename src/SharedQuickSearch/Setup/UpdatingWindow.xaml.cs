@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media.Animation;
 
@@ -97,10 +98,12 @@ public partial class UpdatingWindow : Window
             restoreMetadata = null;
             candidate.Dispose();
             candidate = null;
+            _result = Updated;
+            UpdateHealth.Remove(healthPath);
             UpdateService.MarkUpdateHealthy();
             SetProgress(1, "新版本已启动");
             TitleText.Text = $"已更新到 {InstallerEngine.Version}";
-            Flow.PlayClose(Stage, () => Application.Current.Shutdown());
+            Flow.PlayClose(Stage, Finish);
         }
         catch (Exception ex)
         {
@@ -115,12 +118,18 @@ public partial class UpdatingWindow : Window
             catch (Exception recovery)
             {
                 Log(recovery);
+                _result = RecoveryFailed;
+                UpdateHealth.Remove(healthPath);
                 TitleText.Text = "更新失败，自动恢复未完成";
                 StatusText.Text = "旧程序备份保留在安装目录的 .rollback 文件中，请勿删除。";
                 CloseButton.Visibility = Visibility.Visible;
                 return;
             }
             Log(ex);
+            // 按钮一出现用户就可能马上点关闭，等不到 finally：先把回执删掉、句柄放掉
+            UpdateHealth.Remove(healthPath);
+            candidate?.Dispose();
+            candidate = null;
             TitleText.Text = "这次更新没有完成";
             StatusText.Text = "旧版本照常可用，稍后会自动再试。" + Short(ex);
             CloseButton.Visibility = Visibility.Visible;
@@ -133,13 +142,30 @@ public partial class UpdatingWindow : Window
             }
             catch { }
             await Task.Delay(TimeSpan.FromSeconds(15));
-            if (IsVisible) Flow.PlayClose(Stage, () => Application.Current.Shutdown());
+            if (IsVisible) Flow.PlayClose(Stage, Finish);
         }
         finally
         {
             candidate?.Dispose();
-            try { if (healthPath is not null) File.Delete(healthPath); } catch { }
+            UpdateHealth.Remove(healthPath);
         }
+    }
+
+    [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool TerminateProcess(IntPtr process, uint exitCode);
+
+    /// <summary>退出码：给复测和排查用，软件自己不看。</summary>
+    private const int Updated = 0, RolledBack = 2, RecoveryFailed = 3;
+    private int _result = RolledBack;
+
+    /// <summary>
+    /// 更新器的事都做完了，直接结束进程，不走 WPF 的卸载清理：那一步还要现加载运行库文件，文件被别的清理软件删掉就会报“未处理异常”。
+    /// 到这里文件都已经写完并关闭、回执已经删掉，直接结束是安全的。
+    /// </summary>
+    private void Finish()
+    {
+        TerminateProcess(GetCurrentProcess(), (uint)_result);
+        Application.Current.Shutdown(_result); // 万一上面没成功
     }
 
     private async Task WaitForOldProcessAsync()
@@ -181,5 +207,5 @@ public partial class UpdatingWindow : Window
         catch { }
     }
 
-    private void CloseButton_Click(object sender, RoutedEventArgs e) => Flow.PlayClose(Stage, () => Application.Current.Shutdown());
+    private void CloseButton_Click(object sender, RoutedEventArgs e) => Flow.PlayClose(Stage, Finish);
 }

@@ -17,7 +17,7 @@
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
-    <Version>1.13.5</Version>
+    <Version>1.13.8</Version>
     <AssemblyTitle>共享速搜</AssemblyTitle>
     <Product>共享速搜</Product>
     <Company>@老李Oldlee</Company>

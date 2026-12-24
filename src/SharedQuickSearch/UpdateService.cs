@@ -94,6 +94,8 @@ public sealed class UpdateService : IDisposable
         first.Tick += async (_, _) =>
         {
             first.Stop();
+            // 更新程序解压的运行库：等它退出以后再清，不在更新过程里清
+            _ = Task.Run(() => ExtractedRuntime.Clean(ExtractedRuntime.DefaultFolder, CurrentVersion, ExtractedRuntime.IsRunning));
             await CheckAsync(manual: false);
             _checkTimer.Start();
         };
@@ -451,7 +453,7 @@ public sealed class UpdateService : IDisposable
         SaveState(state);
     }
 
-    /// <summary>已经更新成功：删掉旧安装包，清掉失败记录。</summary>
+    /// <summary>已经更新成功：删掉旧安装包，清掉失败记录。由更新器调用，不能动运行库：它自己还在用。</summary>
     public static void MarkUpdateHealthy() => CleanupOldPackages(confirmed: true);
 
     private static void CleanupOldPackages(bool confirmed = false)
@@ -473,11 +475,7 @@ public sealed class UpdateService : IDisposable
                 // 装上了：清掉尝试次数，但记着坏包，免得以后又下载
                 SaveState(new UpdateState { PackageFailures = state.PackageFailures });
             }
-            // 每个版本的更新程序（共享速搜-x.y.z.exe）都会在 %TEMP%\.net 下解压一份运行库，用完清掉
-            var extracted = Path.Combine(Path.GetTempPath(), ".net");
-            if (Directory.Exists(extracted))
-                foreach (var folder in Directory.EnumerateDirectories(extracted, "共享速搜-*"))
-                    try { Directory.Delete(folder, recursive: true); } catch { }
+            UpdateHealth.RemoveStale(UpdatesFolder, TimeSpan.FromDays(1));
         }
         catch { }
     }

@@ -92,3 +92,37 @@ public static class UpdateRules
         return hash == manifest.Sha256 ? null : "安装包校验没通过（SHA-256 不一致），已丢弃";
     }
 }
+
+/// <summary>判断现在能不能重启换版本时要看的情况。</summary>
+/// <param name="ImportantScan">正在做不能白费的扫描：第一次扫描、没扫完的补扫、欠着的完整扫描、用户自己点的刷新。定时的快速校准不算。</param>
+/// <param name="ScanRunning">这次扫描已经跑了多久。</param>
+public sealed record UpdateMoment(bool DraggingOut, bool HasCollected, bool OtherWindows, bool AppVisible, bool ImportantScan, TimeSpan ScanRunning, TimeSpan Idle);
+
+public static class UpdateTiming
+{
+    public static readonly TimeSpan AwayFor = TimeSpan.FromMinutes(10);
+    /// <summary>扫描再久也不能一直挡着更新：可能是卡在坏掉的共享盘上了。</summary>
+    public static readonly TimeSpan ScanLimit = TimeSpan.FromHours(6);
+
+    public static bool CanApply(UpdateMoment now)
+    {
+        if (now.DraggingOut || now.OtherWindows) return false;
+        if (now.HasCollected && now.Idle < TimeSpan.FromMinutes(2)) return false;
+        // 扫描不能接着上次的进度做，重启就要从头扫：离开多久都不打断。只在扫描真的在跑时才挡，离线没在扫的不影响更新
+        if (now.ImportantScan && now.ScanRunning < ScanLimit) return false;
+        if (now.Idle >= AwayFor) return true;
+        return !now.AppVisible && !now.ImportantScan;
+    }
+}
+
+/// <summary>底栏的索引摘要。</summary>
+public static class IndexSummaryText
+{
+    /// <param name="unfinished">还有目录没完整扫过：不能显示成“实时同步”，让人以为一切正常。</param>
+    public static string For(int count, bool unfinished, int offlineRoots)
+    {
+        if (count == 0) return "尚未建立索引";
+        if (unfinished) return $"共享盘还没扫完，目前只有 {count:N0} 个";
+        return $"{count:N0} 个文件" + (offlineRoots > 0 ? $" · {offlineRoots} 个目录离线" : " · 实时同步");
+    }
+}

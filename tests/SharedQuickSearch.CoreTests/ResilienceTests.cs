@@ -17,6 +17,8 @@ internal static class ResilienceTests
             await ChangeAddress(check, folder);
             BothAddresses(check, folder);
             await StaleIndex(check, folder);
+            await UnfinishedScan(check, folder);
+            UpdateMoments(check);
             await Guard(check);
             await Hang(check, folder);
         }
@@ -504,6 +506,85 @@ internal static class ResilienceTests
         }
         var quick = await index.RebuildAsync(new[] { two }, None, null, default, quick: true);
         check("换地址：随后的快速核对沿用全部文件夹，不重新列", quick.ReusedDirectories == 5 && index.Count == count, quick.ReusedDirectories.ToString());
+    }
+
+    // ---------------- 没扫完 ----------------
+
+    private static void UpdateMoments(Action<string, bool, string> check)
+    {
+        static TimeSpan M(double minutes) => TimeSpan.FromMinutes(minutes);
+        var away = new UpdateMoment(false, false, false, AppVisible: true, ImportantScan: false, TimeSpan.Zero, M(10));
+        var almost = TimeSpan.FromSeconds(599);
+        check("更新时机：离开满 10 分钟才更新，9 分 59 秒不行", UpdateTiming.CanApply(away) && !UpdateTiming.CanApply(away with { Idle = almost }), "");
+        check("更新时机：没在用、窗口收起，不用等 10 分钟", UpdateTiming.CanApply(away with { AppVisible = false, Idle = M(0) }), "");
+        var scanning = away with { ImportantScan = true, ScanRunning = M(30) };
+        check("更新时机：没扫完时，离开 0、9:59、10、11 分钟、5 小时都不打断",
+            new[] { M(0), almost, M(10), M(11), M(300) }.All(x => !UpdateTiming.CanApply(scanning with { Idle = x }) && !UpdateTiming.CanApply(scanning with { Idle = x, AppVisible = false })), "");
+        check("更新时机：扫描卡了 6 小时以上，不再一直挡着更新", UpdateTiming.CanApply(scanning with { ScanRunning = M(361) }) && !UpdateTiming.CanApply(scanning with { ScanRunning = M(359) }), "");
+        check("更新时机：没扫完但离线、没在扫，照常更新", UpdateTiming.CanApply(away with { ImportantScan = false }), "");
+        check("更新时机：拖文件、有别的窗口、刚挑完文件，都不更新",
+            !UpdateTiming.CanApply(away with { DraggingOut = true }) && !UpdateTiming.CanApply(away with { OtherWindows = true }) && !UpdateTiming.CanApply(away with { HasCollected = true, AppVisible = false, Idle = M(1) }), "");
+        check("底栏：没扫完不显示“实时同步”，扫完才显示",
+            !IndexSummaryText.For(20, true, 0).Contains("实时同步") && IndexSummaryText.For(20, true, 0).Contains("还没扫完") && IndexSummaryText.For(160, false, 0) == "160 个文件 · 实时同步" && IndexSummaryText.For(0, true, 0) == "尚未建立索引", IndexSummaryText.For(20, true, 0));
+    }
+
+    /// <summary>同事遇到的：设置好了，却只有实时监听捡到的 20 个文件。</summary>
+    private static async Task UnfinishedScan(Action<string, bool, string> check, string folder)
+    {
+        var old = NewRoot(folder, "unfinished-old");
+        for (var i = 0; i < 300; i++) Touch(old, "夹" + i % 20, $"MC{i}.jpg");
+        var now = Path.Combine(folder, "unfinished-new", "root");
+        Directory.CreateDirectory(Path.GetDirectoryName(now)!);
+        using var index = new FileIndexService(Path.Combine(folder, "unfinished.json"));
+        await index.RebuildAsync(new[] { old }, None, null, default);
+        check("没扫完：正常扫完的算扫过", index.LooksScanned(old), "");
+
+        var failed = await index.RebuildAsync(new[] { now }, None, null, default); // 换了地址，刚好连不上
+        check("没扫完：连不上时要记下来", failed.IncompleteRoots.Contains(now), "");
+        Directory.Move(old, now);
+        var fresh = Enumerable.Range(0, 20).Select(i => Path.Combine(now, "夹1", $"新{i}.jpg")).ToArray();
+        foreach (var file in fresh) File.WriteAllText(file, "x");
+        await index.ApplyChangesAsync(fresh, None);
+        check("没扫完：只有实时监听捡到的 20 个，不能当成扫过", index.Count == 20 && !index.LooksScanned(now), index.Count.ToString());
+        var scanned = new List<string>();
+        var groups = RootAddresses.Group(new[] { now }, None, None);
+        check("没扫完：会被列入补扫", RootAddresses.Unscanned(groups, scanned).SequenceEqual(new[] { now }), "");
+        var resumed = await index.RebuildAsync(new[] { now }, None, null, default, quick: true); // 自动补扫
+        check("没扫完：补扫一次就搜得到了", resumed.IncompleteRoots.Count == 0 && Hits(index, "MC164") == 1 && index.LooksScanned(now), index.Count.ToString());
+
+        const string a = @"\\A\素材", b = @"\\B\素材";
+        var both = RootAddresses.Group(new[] { a, b }, new[] { b }, new[] { RootAddresses.PairKey(a, b)! });
+        check("没扫完：同一份的两个地址，扫过一个就行", RootAddresses.Unscanned(both, new[] { a }).Count == 0 && RootAddresses.Unscanned(both, None).SequenceEqual(new[] { b }), "");
+
+        // 扫到一半被停掉
+        using var half = new FileIndexService(Path.Combine(folder, "half.json"));
+        using var stop = new CancellationTokenSource();
+        var cancelled = false;
+        try { await half.RebuildAsync(new[] { now }, None, new StopAtOnce(stop), stop.Token); } catch (OperationCanceledException) { cancelled = true; }
+        await half.ApplyChangesAsync(fresh, None);
+        check("没扫完：中途停止后只剩零星文件，也不能当成扫过", cancelled && !half.LooksScanned(now), half.Count.ToString());
+        var shared = Enumerable.Range(0, 200).Select(i => new FileEntry { Name = $"同事{i}.jpg", FullPath = Path.Combine(now, $"同事{i}.jpg"), ParentPath = now, RootPath = now, Extension = ".jpg" }).ToList();
+        check("没扫完：可以先换成同事的索引；扫完整的不会被覆盖",
+            await half.ImportAsync(shared, None) == 0 && await half.ImportAsync(shared, None, replace: true) == 200 && await index.ImportAsync(shared, None) == 0, half.Count.ToString());
+
+        // 服务器刚重启：目录在，但是空的
+        Directory.Move(now, now + "-真的");
+        Directory.CreateDirectory(now);
+        var before = index.Count;
+        var empty = await index.RebuildAsync(new[] { now }, None, null, default);
+        check("突然变空：保留原来的索引，等下再扫", index.Count == before && empty.IncompleteRoots.Contains(now) && empty.Errors.Count == 1, index.Count.ToString());
+        Directory.Delete(now);
+        Directory.Move(now + "-真的", now);
+        var back = await index.RebuildAsync(new[] { now }, None, null, default);
+        check("突然变空：恢复后正常", back.IncompleteRoots.Count == 0 && index.Count == before, index.Count.ToString());
+        foreach (var file in fresh) File.Delete(file);
+        await index.RebuildAsync(new[] { now }, None, null, default, quick: true);
+        check("真的删掉一部分：照常去掉", index.Count == before - 20, index.Count.ToString());
+    }
+
+    private sealed class StopAtOnce(CancellationTokenSource stop) : IProgress<IndexProgress>
+    {
+        public void Report(IndexProgress value) => stop.Cancel();
     }
 
     // ---------------- 诊断 ----------------

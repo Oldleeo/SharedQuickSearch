@@ -66,6 +66,7 @@ internal static class DiagnosticsReport
             Line($"索引 {index.Count:N0} 条 · 目录 {roots.Length} 个 · 排除 {settings.ExcludedPaths.Count} 个 · 状态：{Diagnostics.Mask(status)}");
             if (settings.ActiveAddresses.Count > 0) Line("自动换过地址，现在用：" + string.Join("、", settings.ActiveAddresses.Select(Diagnostics.Mask)));
             Line($"地址配对：已确认同一份 {settings.ConfirmedServers.Count} · 确认不同 {settings.DifferentServers.Count} · 待确认 {RootAddresses.PendingPairs(PathRules.NormalizeDistinct(roots), settings.ConfirmedServers, settings.DifferentServers).Count}");
+            Line($"扫描完整的目录 {settings.ScannedRoots?.Count.ToString() ?? "未判断"} / {roots.Length} · 还欠完整扫描：{(settings.FullScanOwed ? "是" : "否")}");
             foreach (var (root, state) in monitor.RootStates) Line($"监听 {Diagnostics.Mask(root)}：{state}");
             Line($"全组缓存 {settings.TeamCacheMode}：{(thumbnails.Team is { } team ? team.State + " · " + team.Describe() : "未开启")}");
             Line($"预热 {OnOff(settings.ThumbnailPrefetch)} · 双击 Ctrl {OnOff(settings.DoubleCtrlSummon)} · 剪贴板预填 {OnOff(settings.ClipboardPrefill)} · 打开方式 {settings.LaunchMode}");

@@ -14,7 +14,11 @@ public sealed record IndexProgress(
 /// <summary>文件夹预览：挑出来做拼图的几个文件，以及直接子项的数量。全部来自本机索引，不访问共享盘。</summary>
 public sealed record FolderPreviewInfo(IReadOnlyList<FileEntry> Samples, int FileCount, int FolderCount, DateTime NewestUtc);
 
-public sealed record IndexBuildResult(int EntryCount, int SkippedCount, IReadOnlyList<string> Errors, TimeSpan Elapsed, int ReusedDirectories = 0);
+public sealed record IndexBuildResult(int EntryCount, int SkippedCount, IReadOnlyList<string> Errors, TimeSpan Elapsed, int ReusedDirectories = 0)
+{
+    /// <summary>这次没扫完整的索引目录（连不上、中途断开、突然变成空的）：要再补扫。</summary>
+    public IReadOnlyCollection<string> IncompleteRoots { get; init; } = Array.Empty<string>();
+}
 
 /// <summary>一次搜索的完整结果：排好序的前 N 项、总命中数、各分类命中数、识别出的条件、耗时。</summary>
 public sealed record SearchResponse(
@@ -255,7 +259,8 @@ public sealed class FileIndexService : IDisposable
     /// 用同事共享的索引作为起点（只在本机还没有索引时）。按自己的排除规则过滤后直接可以搜，
     /// 调用方随后做一次快速校准，把共享索引之后的变化补上。返回导入的条数；本机已经有索引时返回 0。
     /// </summary>
-    public async Task<int> ImportAsync(IReadOnlyList<FileEntry> entries, IReadOnlyCollection<string> exclusions)
+    /// <param name="replace">现有索引没扫完整（只有实时监听捡到的零星文件）时，允许换掉它。</param>
+    public async Task<int> ImportAsync(IReadOnlyList<FileEntry> entries, IReadOnlyCollection<string> exclusions, bool replace = false)
     {
         var normalizedExclusions = PathRules.NormalizeDistinct(exclusions);
         var records = await Task.Run(() =>
@@ -276,7 +281,7 @@ public sealed class FileIndexService : IDisposable
         await _mutate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_snapshot.Records.Count > 0 || _rebuilding) return 0; // 已经有了 / 正在扫：不覆盖
+            if ((_snapshot.Records.Count > 0 && (!replace || _snapshot.Records.Count >= records.Count)) || _rebuilding) return 0; // 已经有了 / 正在扫：不覆盖
             Publish(new Snapshot(records));
         }
         finally { _mutate.Release(); }
@@ -361,6 +366,7 @@ public sealed class FileIndexService : IDisposable
         var failedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         // 这次扫描里每个文件夹的 (列出内容时的修改时间, 当前修改时间)，提交前统一写进记录
         var listings = new Dictionary<string, (DateTime Listed, DateTime Modified)>(StringComparer.OrdinalIgnoreCase);
+        var incomplete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var skipped = 0;
         var scanned = 0;
         var reused = 0;
@@ -394,9 +400,11 @@ public sealed class FileIndexService : IDisposable
                     {
                         errors.Add($"无法访问：{root}");
                         failedPaths.Add(root);
+                        incomplete.Add(root);
                         continue;
                     }
 
+                    var beforeRoot = entries.Count;
                     var pending = new Stack<string>();
                     pending.Push(root);
                     while (pending.Count > 0)
@@ -440,7 +448,8 @@ public sealed class FileIndexService : IDisposable
                             var options = new EnumerationOptions
                             {
                                 RecurseSubdirectories = false,
-                                IgnoreInaccessible = true,
+                                // 子文件夹没权限就跳过；索引目录自己没权限必须报出来，不能当成“里面是空的”
+                                IgnoreInaccessible = !current.Equals(root, StringComparison.OrdinalIgnoreCase),
                                 ReturnSpecialDirectories = false,
                                 AttributesToSkip = FileAttributes.ReparsePoint
                             };
@@ -466,6 +475,8 @@ public sealed class FileIndexService : IDisposable
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
                         {
                             failedPaths.Add(current);
+                            // 根目录都列不出来，或者扫到一半断线：这个目录没扫完。个别文件夹自己有问题不算
+                            if (current.Equals(root, StringComparison.OrdinalIgnoreCase) || ShareGuard.ProbePath(root) != PathStatus.Exists) incomplete.Add(root);
                             if (errors.Count < 20) errors.Add($"跳过 {current}：{ex.Message}");
                         }
                         ReportMaybe(current);
@@ -475,6 +486,18 @@ public sealed class FileIndexService : IDisposable
                             if (DateTime.UtcNow - lastReportUtc < TimeSpan.FromMilliseconds(400)) return;
                             progress?.Report(CreateProgress(scanned, processedDirectories, pending.Count, started, path));
                             lastReportUtc = DateTime.UtcNow;
+                        }
+                    }
+
+                    // 上次有很多东西，这次一个都没有，又没报错：多半是服务器刚启动、共享还没挂好。保留上次的，等下再扫
+                    if (entries.Count == beforeRoot && !failedPaths.Contains(root))
+                    {
+                        var own = new[] { root };
+                        if (previous.Records.Where(x => PathRules.IsUnderAny(x.Entry.FullPath, own)).Skip(100).Any())
+                        {
+                            errors.Add($"{root} 现在是空的，先保留上次的索引");
+                            failedPaths.Add(root);
+                            incomplete.Add(root);
                         }
                     }
                 }
@@ -517,7 +540,7 @@ public sealed class FileIndexService : IDisposable
                 elapsed.TotalSeconds <= 0 ? 0 : Count / elapsed.TotalSeconds));
             if (failedPaths.Count == 0) _needsFullScan = false;
             LastRebuildWasFull = !quick;
-            return new IndexBuildResult(Count, skipped, errors, DateTime.UtcNow - started, reused);
+            return new IndexBuildResult(Count, skipped, errors, DateTime.UtcNow - started, reused) { IncompleteRoots = incomplete };
         }
         finally
         {
@@ -578,6 +601,23 @@ public sealed class FileIndexService : IDisposable
         var step = Math.Max(1, files.Count / 40);
         var samples = files.Where((_, i) => i % step == 0).Take(40).Select(x => new FileSample(x.FullPath[from.Length..], x.Size, x.LastWriteUtc)).ToList();
         return RootAddresses.Compare(samples, to);
+    }
+
+    /// <summary>
+    /// 从旧版本升级时判断一个目录以前有没有完整扫过：有“列全过”的文件夹，或者条目够多。
+    /// 实时监听捡来的零星文件两样都没有。判断错了也只是多扫一遍。
+    /// </summary>
+    public bool LooksScanned(string root)
+    {
+        var folder = new[] { root };
+        var count = 0;
+        foreach (var record in _snapshot.Records)
+        {
+            if (!PathRules.IsUnderAny(record.Entry.FullPath, folder)) continue;
+            if (record.Entry.IsDirectory && record.Entry.ListedUtc != default) return true;
+            if (++count >= 1000) return true;
+        }
+        return false;
     }
 
     /// <summary>索引里有没有这些目录（包括目录自己那一条）。</summary>

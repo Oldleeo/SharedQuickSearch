@@ -28,6 +28,25 @@ public static class UpdateHealth
         File.Move(staging, receiptPath, overwrite: true);
     }
 
+    /// <summary>这次更新的回执用完了（包括只写到一半的）。</summary>
+    public static void Remove(string? receiptPath)
+    {
+        if (receiptPath is null) return;
+        foreach (var file in new[] { receiptPath, receiptPath + ".new" })
+            try { File.Delete(file); } catch { }
+    }
+
+    /// <summary>以前版本留下的回执。一次更新最多等几分钟，放了很久的肯定没用了。</summary>
+    public static void RemoveStale(string updatesFolder, TimeSpan olderThan)
+    {
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(updatesFolder, "health-*.json*"))
+                try { if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) > olderThan) File.Delete(file); } catch { }
+        }
+        catch { }
+    }
+
     public static bool Matches(string receiptPath, string token, string version, int processId)
     {
         try

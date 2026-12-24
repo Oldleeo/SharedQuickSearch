@@ -13,6 +13,7 @@
     <Compile Include="..\..\src\SharedQuickSearch\UpdateRules.cs" />
     <Compile Include="..\..\src\SharedQuickSearch\UpdateFileTransaction.cs" />
     <Compile Include="..\..\src\SharedQuickSearch\UpdateHealth.cs" />
+    <Compile Include="..\..\src\SharedQuickSearch\ExtractedRuntime.cs" />
     <Compile Include="..\..\src\SharedQuickSearch\UncPaths.cs" />
     <Compile Include="..\..\src\SharedQuickSearch\ShareGuard.cs" />
     <Compile Include="..\..\src\SharedQuickSearch\RootAddresses.cs" />
